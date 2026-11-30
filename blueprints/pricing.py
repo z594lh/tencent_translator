@@ -13,6 +13,7 @@ import json
 from decimal import Decimal
 from flask import Blueprint, request, jsonify
 from services.mysql_service import get_db_connection
+from services.selling_prices import resolve as resolve_selling_price
 from blueprints.user_auth import login_required, permission_required
 from services.profit_calculator import (
     get_unit_costs,
@@ -330,6 +331,8 @@ def _calculate_profit_rate_with_tree(cursor, seller_sku, selling_price, ad_rate,
     执行单个 SKU 的利润率反推计算，并返回 (result_dict, error_msg, calc_tree)。
     传 shop_id 则实时调 Amazon API 获取准确费率，不传则走缓存表。
     """
+    assumption = resolve_selling_price(mode='scenario', manual_price=selling_price)
+    selling_price = assumption['unit_price'] if assumption['unit_price'] is not None else Decimal(0)
     exchange_rate = get_exchange_rate(cursor, 'CNY', 'USD')
     if shop_id is not None:
         costs = get_unit_costs_with_api(cursor, seller_sku, exchange_rate, shop_id)

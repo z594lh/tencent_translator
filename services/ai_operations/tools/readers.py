@@ -5,6 +5,7 @@ from decimal import Decimal,InvalidOperation
 from copy import deepcopy
 from services.listing_performance.common import DomainError
 from services import profit_calculator
+from services.selling_prices import resolve as resolve_selling_price
 from .. import plan_store
 from . import data
 
@@ -80,6 +81,7 @@ def simulate_price(ctx,args):
         if len(values)!=3 or not all(v.is_finite() for v in values.values()) or not Decimal('.01')<=values['selling_price']<=Decimal('100000') or any(not 0<=values[k]<1 for k in ('ad_rate','refund_rate')):raise ValueError()
         costs=source['unit_costs']
         if costs['fixed_total'] is None or costs['commission_rate'] is None:raise ValueError()
-        result=profit_calculator.calculate_profit_rate(Decimal(str(costs['fixed_total'])),values['selling_price'],Decimal(str(costs['commission_rate'])),values['ad_rate'],values['refund_rate'])
+        price_result=resolve_selling_price(mode='scenario',manual_price=values['selling_price'])
+        result=profit_calculator.calculate_profit_rate(Decimal(str(costs['fixed_total'])),price_result['unit_price'],Decimal(str(costs['commission_rate'])),values['ad_rate'],values['refund_rate'])
     except (InvalidOperation,ValueError,TypeError):raise DomainError(model_text('readers.ddf1471c3114'),422) from None
-    return {'sku':args['sku'],'currency':'USD','assumptions':values,'result':result,'note':model_text('readers.1b295bcba709')}
+    return {'sku':args['sku'],'currency':'USD','assumptions':values,'selling_price':price_result,'result':result,'note':model_text('readers.1b295bcba709')}

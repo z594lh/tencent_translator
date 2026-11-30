@@ -16,6 +16,8 @@ import re
 from services.listing_performance import analysis_service as analysis
 from services.listing_performance.common import DomainError, parse_date, utc_now
 from services import profit_calculator
+from services import selling_prices
+from services.ai_operations.language import text as model_text
 from services.ads_display import AUTO_LABELS, AUTO_ALIASES
 
 
@@ -394,22 +396,12 @@ def unit_profit_reference(cursor, shop, market, sku):
     """
     result = {'sku': sku, 'price': None, 'profit': None, 'margin': None, 'updated_at': None,
               'reliable': False, 'warnings': [], 'scenarios': []}
-    cursor.execute('''SELECT our_price,discounted_price,updated_at FROM amazon_listing_offers
-        WHERE shop_id=%s AND BINARY marketplace_id=BINARY %s AND BINARY sku=BINARY %s
-        AND audience='ALL' AND currency='USD' AND (start_at IS NULL OR start_at<=%s)
-        AND (end_at IS NULL OR end_at>%s) ORDER BY updated_at DESC,id DESC LIMIT 2''',
-                   (shop, market, sku, utc_now(), utc_now()))
-    offers = cursor.fetchall()
-    if not offers or offers[0]['our_price'] is None or analysis.amount(offers[0]['our_price']) <= 0:
-        result['warnings'].append('无有效USD普通受众实际报价；不用Listing标价或历史均价冒充当前售价')
+    price_result = selling_prices.current(cursor, shop, market, sku)
+    result['selling_price'] = price_result
+    if price_result['unit_price'] is None or price_result['unit_price'] <= 0:
+        result['warnings'].append(model_text('pricing.selling_price_unavailable', reasons=','.join(price_result['reason_codes'])))
         return result
-    offer = offers[0]
-    if len(offers) > 1 and offers[1]['updated_at'] == offer['updated_at'] and offers[1]['our_price'] != offer['our_price']:
-        result['warnings'].append('同一同步时刻有冲突报价，无法确认当前售价')
-        return result
-    result.update(price=analysis.amount(offer['our_price']), updated_at=offer['updated_at'])
-    if offer['discounted_price'] is not None:
-        result['warnings'].append('存在促销价但缺独立促销排期，此处仅用our_price基础报价，不保证当前实付价')
+    result.update(price=price_result['unit_price'], updated_at=price_result['evidence'].get('captured_at'))
     # 原成本函数按全局产品SKU读取，先排除大小写/重复记录歧义，不擅自改变底层成本算法。
     cursor.execute('SELECT seller_sku FROM products WHERE seller_sku=%s', (sku,))
     products = cursor.fetchall()
@@ -454,7 +446,7 @@ def unit_profit_tables(references):
     """只展示当前单件利润及理想上限，不泄露成本细分；情景必须有完整来源才能列出。"""
     if not references:
         return '未提供单件利润参考（需售价计算或成本查看权限）；不能编造盈亏线。'
-    lines = [table(['SKU', '实际基础报价USD', '报价同步时间（数据库原值）', '零广告零退货单件利润USD',
+    lines = [table(['SKU', model_text('pricing.selling_price_column'), model_text('pricing.snapshot_time_column'), '零广告零退货单件利润USD',
                     '模型利润率/理想广告承受上限', '有效性'],
                    [[r['sku'], number(r['price']), r['updated_at'], number(r['profit']), number(r['margin'], ratio=True),
                      '可作当前模型参考，仍忽略退款及额外费用' if r['reliable'] else '；'.join(r['warnings'])] for r in references])]
@@ -500,7 +492,7 @@ def render_document(data, metadata):
     lines.extend(['### 最近 3 天逐日', sku_table(summaries[:3]), '### 7 / 15 / 30 天汇总', sku_table(summaries[3:])])
     lines.extend(['## 当前售价零广告/零退货单件利润参考',
                   '- 与售价反向计算共用profit_calculator底层成本及calculate_profit_rate：广告费率=0、退货率=0。仅本地已存成本/费率，不实时调用Amazon；与费用页刚刷新API后的结果可能不同。',
-                  '- 使用普通受众USD实际报价our_price，不使用list_price标价；报价/成本是当前数据库快照，不是上述历史日的设置。头程沿用现有全局产品SKU分摊，未另造新算法。',
+                  model_text('pricing.selling_price_basis'),
                   '- 单件利润=售价－采购－头程－FBA－佣金；利润率是理想广告承受上限，未包含退货、优惠券及其他额外费用，不是保证盈利的目标。',
                   '- 单SKU等售价同成本且无跨SKU购买时，广告订单盈亏平衡ACOS可参考该利润率；全SKU盈亏平衡TACOS也可参考。共享组/跨SKU归因不满足此前提，禁止直接套用；利润非正时没有正广告空间。',
                   unit_profit_tables(data.get('unit_profits', [])), data.get('pricing_note', '')])

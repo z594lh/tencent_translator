@@ -1,5 +1,49 @@
 [
   {
+    "key": "pricing.selling_price_column",
+    "label": "单件利润参考的成交价列名",
+    "default": "当前暂估成交价USD",
+    "category": "tools",
+    "locations": ["services/listing_performance/analysis_export.py"],
+    "variables": [],
+    "delivery": "query",
+    "trigger": "提供单件利润参考表时作为价格列标题显示。",
+    "purpose": "区分当前估价与历史实际成交金额。"
+  },
+  {
+    "key": "pricing.snapshot_time_column",
+    "label": "单件利润参考的快照时间列名",
+    "default": "报价同步时间（UTC）",
+    "category": "tools",
+    "locations": ["services/listing_performance/analysis_export.py"],
+    "variables": [],
+    "delivery": "query",
+    "trigger": "提供单件利润参考表时作为快照时间列标题显示。",
+    "purpose": "说明报价同步时刻的时区。"
+  },
+  {
+    "key": "pricing.selling_price_unavailable",
+    "label": "成交价无法可靠暂估时的说明",
+    "default": "当前成交价待确认，未计算当前价格利润场景。原因码：{reasons}。不得用标价、0或企业价代替；历史利润仍直接读取原日报。",
+    "category": "tools",
+    "locations": ["services/ai_operations/pricing.py", "services/listing_performance/analysis_export.py"],
+    "variables": ["reasons"],
+    "delivery": "query",
+    "trigger": "AI查询售价资料或获取单件利润参考，且活动资格、快照或报价不足以确定当前暂估价时发送。",
+    "purpose": "防止把缺价当0，或使用未经核实的价格推导利润。"
+  },
+  {
+    "key": "pricing.selling_price_basis",
+    "label": "统一成交价与价格情景的口径",
+    "default": "售价统一由成交价服务解析。历史报表优先使用财务商品本金及订单商品净额，已成交金额不再按活动打折；当前价格场景按普通买家USD报价、有效排期及可确认的活动暂估，实际订单优惠资格和最终金额可能不同。无法确定券、叠加或买家资格时不猜测。人工输入售价是独立假设，不自动扣优惠。快照及成本属于当前资料，不回推历史；采购、头程及费用沿用原成本模型。",
+    "category": "tools",
+    "locations": ["services/ai_operations/pricing.py", "services/listing_performance/analysis_export.py"],
+    "variables": [],
+    "delivery": "query",
+    "trigger": "AI读取售价与成本资料或单件利润参考时随返回资料发送。",
+    "purpose": "说明实际、暂估与人工情景三种价格的来源和边界，避免重复扣优惠。"
+  },
+  {
     "key": "facts.e04784ad3b64",
     "label": "冻结资料的用途与历史适用范围",
     "default": "本资料用于生成具体运营方案；读取资料本身不调用AI或执行修改，当前设置不作为历史回测资料。",

@@ -18,6 +18,8 @@ from services.mysql_service import get_db_connection
 from services.cron_tasks.execution import resource_guard
 from services import listing_product_sync
 from services import listing_competitors
+from services.selling_prices import promotion_view
+from pymysql import MySQLError
 from services import listing_pricing_service as pricing
 from services import listing_text_service as text_editor
 from services import listing_image_service as image_editor
@@ -53,6 +55,33 @@ def _require_shop_id_from_body(data: dict) -> int:
 # ========================
 # 路由：数据库查询（前端展示用）
 # ========================
+
+@amazon_listing_bp.get('/amazon/listing-promotions')
+@login_required
+@permission_required('amazon_listings:page')
+def get_listing_promotions():
+    """读取本地促销快照，不触发外部采集。"""
+    try:
+        shop_id = _require_shop_id()
+        sku = request.args.get('sku') or None
+        if shop_id <= 0 or (sku and len(sku) > 255):
+            return jsonify(status='error', message='店铺或SKU参数无效'), 400
+        result = promotion_view.read(shop_id, sku)
+    except LookupError as exc:
+        return jsonify(status='error', message=str(exc)), 404
+    except MySQLError as exc:
+        if exc.args and exc.args[0] == 1146:
+            return jsonify(status='error', message='促销数据表尚未部署，请联系管理员'), 503
+        return jsonify(status='error', message='暂时无法读取促销资料，请稍后重试'), 503
+    except ValueError as exc:
+        if str(exc) == 'selling_price_scope_mismatch':
+            return jsonify(status='error', message='店铺未启用或未配置凭证组'), 404
+        if str(exc).startswith(('缺少必要参数', 'shop_id 必须')):
+            return jsonify(status='error', message=str(exc)), 400
+        return jsonify(status='error', message='暂时无法读取促销资料，请稍后重试'), 503
+    response = jsonify(status='success', data=result)
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 @amazon_listing_bp.route('/amazon/listings/<sku>/change-history', methods=['GET'])
 @amazon_listing_bp.route('/amazon/listings/<sku>/change-history/<int:history_id>', methods=['GET'])
@@ -2100,8 +2129,9 @@ def _get_listings_from_db(shop_id, sku=None, asin=None, product_type=None, statu
             cursor.execute(sql, tuple(params + [page_size, offset]))
             rows = cursor.fetchall()
 
-            # 批量查询关联的 issues
+            # 当前页批量补充商品摘要，详情按需查询。
             listing_competitors.attach(cursor, rows)
+            promotion_view.attach_summaries(cursor, shop_id, rows)
             if rows:
                 skus = [r['sku'] for r in rows]
                 placeholders = ','.join(['%s'] * len(skus))
