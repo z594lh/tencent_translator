@@ -49,7 +49,8 @@ def matches_product(item, sku, asin):
     return bool(item.get('sku') or item.get('asin')) and (not item.get('sku') or item['sku'] == sku) and (not item.get('asin') or item['asin'] == asin)
 
 
-def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL', snapshot_id=None):
+def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL', snapshot_id=None,
+          retrospective=False):
     """只估算能确定的报价/活动；券领取、买赠、未知资格及叠加不猜测。"""
     evidence = {'snapshot_id':snapshot_id, 'promotion_candidates':[]}
     def unavailable(code):return outcome(quantity,currency,reasons=[code],evidence=evidence)
@@ -96,7 +97,8 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
         # 快照是在当时已发布版本上形成，过期时间按下单时刻判断。
         if promotion.get('status') not in ('RUNNING','UPCOMING'):
             continue
-        state=active(promotion.get('schedule',{}),at)
+        schedule = promotion.get('schedule') or {}
+        state=active(schedule,at)
         if state is None:return unavailable('invalid_promotion_schedule')
         if not state:continue
         selection=promotion.get('selection') or {}
@@ -108,6 +110,8 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
         items=(selection.get('selectionDetails') or {}).get('items',[])
         matched=[x for x in items if matches_product(x, sku, asin)]
         if not matched:continue
+        if retrospective and not (instant(schedule.get('startDate')) and instant(schedule.get('endDate'))):
+            return unavailable('historical_promotion_schedule_unconfirmed')
         if len(matched)!=1:return unavailable('promotion_item_conflict')
         evidence['promotion_candidates'].append({k:promotion.get(k) for k in
             ('promotionId','promotionTitle','promotionType','status','schedule','customerSegments','purchaseRequirements')})
@@ -180,7 +184,7 @@ def financial_amount(item, currency):
 
 def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=None,
             financial=None, payload=None, sku='', asin='', at=None, audience='ALL',
-            manual_price=None, mode='current', snapshot_id=None):
+            manual_price=None, mode='current', snapshot_id=None, retrospective=False):
     """所有利润售价的公开规则入口：实际 > 订单 > 可确认活动暂估；人工假设独立。"""
     if type(quantity) is not int or quantity<=0:
         return outcome(quantity,currency,reasons=['invalid_quantity'])
@@ -197,4 +201,5 @@ def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=Non
             return outcome(quantity,currency,reasons=['invalid_order_amount'])
         return outcome(quantity,currency,amount-discount,status='actual',source='order_item')
     if payload is None:return outcome(quantity,currency,reasons=['price_snapshot_unavailable'])
-    return quote(payload,sku=sku,asin=asin,at=at,quantity=quantity,currency=currency,audience=audience,snapshot_id=snapshot_id)
+    return quote(payload,sku=sku,asin=asin,at=at,quantity=quantity,currency=currency,audience=audience,
+                 snapshot_id=snapshot_id,retrospective=retrospective)

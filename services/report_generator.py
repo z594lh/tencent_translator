@@ -227,7 +227,7 @@ def generate_business_daily(report_date, shop_id=None):
     详细:
       - 收入优先财务商品本金、订单净额，再按当时完整报价/促销快照暂估
       - 无法确认成交价时保留取价审计，不用0生成报表
-      - 首次完整快照后的下一个业务日启用，不回算旧报表
+      - 按请求日期重算，不设成交价生效日
       - 幂等: ON DUPLICATE KEY UPDATE，重复调用安全
       - settled 模式会覆盖同日的 estimated 数据
 
@@ -250,7 +250,6 @@ def generate_business_daily(report_date, shop_id=None):
         exchange_rate = None
         total_affected = 0
         price_days = {}
-        skipped_shops = []
 
         for sid in shops:
             log_id = _log_generation_start(report_type, period, sid)
@@ -260,12 +259,6 @@ def generate_business_daily(report_date, shop_id=None):
                         exchange_rate = get_exchange_rate(cursor)
 
                     priced = selling_prices.day_data(sid, report_date)
-                    if priced is None:
-                        skipped_shops.append(sid)
-                        print(f"[Report] {report_date} shop={sid}: 生效日前不重算历史，或成交价快照尚未启用")
-                        conn.rollback()
-                        _log_generation_end(log_id, 'success', 0)
-                        continue
                     price_days[sid] = priced
                     d = _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced)
                     if d['order_count'] == 0:
@@ -290,7 +283,7 @@ def generate_business_daily(report_date, shop_id=None):
         generate_sku_profit(report_date, shop_id, _price_days=price_days)
 
         return {"status": "success" if price_days else "skipped", "affected_rows": total_affected,
-                "shops_processed": len(price_days), "skipped_shops": skipped_shops}
+                "shops_processed": len(price_days)}
     finally:
         conn.close()
 
@@ -334,11 +327,11 @@ def generate_sku_profit(report_date, shop_id=None, *, _price_days=None):
                     if exchange_rate is None:
                         exchange_rate = get_exchange_rate(cursor)
 
-                    priced = _price_days.get(sid) if _price_days is not None else selling_prices.day_data(sid, report_date)
-                    if priced is None:
+                    if _price_days is not None and sid not in _price_days:
                         conn.rollback()
                         _log_generation_end(log_id, 'success', 0)
                         continue
+                    priced = _price_days[sid] if _price_days is not None else selling_prices.day_data(sid, report_date)
                     sku_settled_qty = priced['financial_qty']
                     sku_sales_from_finance = priced['financial_sales']
                     sku_fees = priced['fees']
@@ -535,6 +528,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
 
         exchange_rate = None
         total_affected = 0
+        source_dates = {}
 
         for sid in shops:
             log_id = _log_generation_start(report_type, period, sid)
@@ -574,10 +568,6 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
 
                     # ---- 3. 统一当前普通买家基础价与活动暂估价；未知保留NULL ----
                     account = price_repository.scope(cursor, sid)
-                    if not price_repository.enabled_day(cursor, account, report_date):
-                        conn.rollback()
-                        _log_generation_end(log_id, 'success', 0)
-                        continue
                     pricing_map = {}
                     for product in products:
                         result = selling_prices.current(cursor, sid, account[1], product['sku'], product['asin'])
@@ -783,6 +773,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                         total_affected += 1
 
                 conn.commit()
+                source_dates[sid] = str(data_end)
                 if log_id:
                     _log_generation_end(log_id, 'success', total_affected)
             except Exception as e:
@@ -791,7 +782,8 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                     _log_generation_end(log_id, 'failed', 0, str(e)[:500])
                 raise
 
-        return {"status": "success", "affected_rows": total_affected, "shops_processed": len(shops)}
+        return {"status": "success", "affected_rows": total_affected, "shops_processed": len(shops),
+                "source_dates": source_dates}
     finally:
         conn.close()
 

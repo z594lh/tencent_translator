@@ -51,7 +51,7 @@ TASKS = {t.id: t for t in (
     _task('sellersprite_cleanup', 'sellersprite_cleanup', '清理卖家精灵Excel原件', '删除上传超过1小时且已成功清洗入库的服务端Excel；保留失败原件、清洗数据与虚拟机原件', '--apply'),
     _task('ai_operations_daily', 'ai_operations_daily', 'ASIN每日AI托管', '北京时间18:30起，仅登记启用ASIN到持久队列；ai_worker.py随后恢复会话、收费分析及正式执行，入队完成不代表优化完成'),
     _task('ads_report', 'ads_report', '生成广告日报', '昨日广告日报', '--daily'),
-    _task('reports', 'reports', '生成经营报表', '生效日以后最近10天经营日报及SKU/库存汇总；成交价生效前报表保留原值', '--daily'),
+    _task('reports', 'reports', '生成经营报表', '按统一成交价规则重算最近10天经营日报及SKU利润，并更新SKU销售和库存汇总', '--daily'),
     _task('rebuild_reports', 'rebuild_reports', '消费报表重建任务', '处理当前待重建列表，不创建新回填范围'),
     _task('exchange_rate', 'exchange_rate', '更新汇率', '原脚本默认币种'),
     _task('storage_fee_sync', 'storage_fee_sync', '同步月度仓储费', '全部启用店铺，原脚本默认账期'),

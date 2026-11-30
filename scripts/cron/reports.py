@@ -39,25 +39,37 @@ def run_daily(start=None, end=None):
         dates = [(today - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(1, 11)]
         print(f"[{now_str}] [Cron] 开始生成最近10天日报...")
 
+    failures = 0
     for report_date in dates:
         try:
-            generate_business_daily(report_date)
+            result = generate_business_daily(report_date)
+            if result['shops_processed']:
+                print(f"[{now_str}] [Cron] 经营日报和SKU利润 {report_date} 已处理 {result['shops_processed']} 家店铺")
+            else:
+                print(f"[{now_str}] [Cron] 经营日报 {report_date} 跳过：没有启用的店铺")
         except Exception as e:
+            failures += 1
             print(f"[{now_str}] [Cron] 经营日报 {report_date} 异常: {e}")
 
-    yesterday = (today - timedelta(days=1)).strftime('%Y-%m-%d')
     try:
-        generate_sku_sales(today.strftime('%Y-%m-%d'))
-        print(f"[{now_str}] [Cron] SKU销售汇总 {today} 完成")
+        result = generate_sku_sales(today.strftime('%Y-%m-%d'))
+        for shop, source_date in result['source_dates'].items():
+            print(f"[{now_str}] [Cron] SKU销售汇总 shop={shop} 已处理，数据截至 {source_date}")
     except Exception as e:
+        failures += 1
         print(f"[{now_str}] [Cron] SKU销售汇总异常: {e}")
 
     try:
         generate_inventory_turnover()
     except Exception as e:
+        failures += 1
         print(f"[{now_str}] [Cron] 库存周转异常: {e}")
 
-    print(f"[{now_str}] [Cron] 日报生成完成")
+    if failures:
+        print(f"[{now_str}] [Cron] 处理结束，共 {failures} 项失败，见以上日期和原因")
+    else:
+        print(f"[{now_str}] [Cron] 报表任务处理完成")
+    return int(bool(failures))
 
 
 if __name__ == '__main__':
@@ -69,4 +81,4 @@ if __name__ == '__main__':
     if not args.daily:
         print("用法: python scripts/cron/reports.py --daily [--start YYYY-MM-DD --end YYYY-MM-DD]")
         sys.exit(1)
-    run_daily(start=args.start, end=args.end)
+    sys.exit(run_daily(start=args.start, end=args.end))

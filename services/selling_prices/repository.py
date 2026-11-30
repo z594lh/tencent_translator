@@ -1,7 +1,7 @@
 """成交价的范围、不可变快照与来源审计；连接和事务由调用方管理。"""
 import hashlib
 import json
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from .resolver import outcome, instant
 
@@ -25,21 +25,6 @@ def scope(cur, shop_id, marketplace_id=None):
     return (row['id'], row['marketplace_id'], row['credential_group_id'], row['region'])
 
 
-def cutover(cur, account):
-    cur.execute('''SELECT MIN(captured_at) AS enabled_at FROM amazon_selling_price_snapshots
-        WHERE shop_id=%s AND marketplace_id=%s AND credential_group_id=%s AND region=%s AND status='ready' ''', account)
-    enabled = cur.fetchone()['enabled_at']
-    # 以首个完整版本后的下一个完整业务日启用，避免用上线后的价格回推当天早先订单。
-    return (enabled.replace(tzinfo=timezone.utc).astimezone(BUSINESS_ZONE).date() + timedelta(days=1)) if enabled else None
-
-
-def enabled_day(cur, account, day):
-    if not isinstance(day, date):
-        day = date.fromisoformat(day)
-    first = cutover(cur, account)
-    return first is not None and day >= first
-
-
 def snapshot_record(cur, account, at, *, ready_only=False):
     """读取指定店铺范围内的最新采集记录；由调用方决定如何使用陈旧资料。"""
     ready_filter = " AND status='ready'" if ready_only else ''
@@ -48,6 +33,17 @@ def snapshot_record(cur, account, at, *, ready_only=False):
         AND captured_at<=%s{ready_filter} ORDER BY captured_at DESC,id DESC LIMIT 1''',
         (*account, at.astimezone(timezone.utc).replace(tzinfo=None)))
     return cur.fetchone()
+
+
+def first_ready_snapshot(cur, account):
+    """没有下单时快照时，使用离采集开始最近的完整版本作为暂估依据。"""
+    cur.execute('''SELECT id,captured_at,payload_json FROM amazon_selling_price_snapshots
+        WHERE shop_id=%s AND marketplace_id=%s AND credential_group_id=%s AND region=%s
+        AND status='ready' AND captured_at<=UTC_TIMESTAMP(6) ORDER BY captured_at,id LIMIT 1''', account)
+    row = cur.fetchone()
+    if row:
+        row['payload'] = json.loads(row.pop('payload_json'))
+    return row
 
 
 def snapshot(cur, account, at):

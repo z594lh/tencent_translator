@@ -126,8 +126,6 @@ def day_data(shop_id, day):
     try:
         with conn.cursor() as cur:
             account = repo.scope(cur, shop_id)
-            if not repo.enabled_day(cur, account, day):
-                return None
             if account[1] != 'ATVPDKIKX0DER':
                 raise PriceUnavailable('report_currency_not_supported')
             cur.execute('''SELECT oi.id,oi.amazon_order_id,oi.order_item_id,oi.seller_sku,oi.asin,
@@ -148,16 +146,31 @@ def day_data(shop_id, day):
                 AND o.order_status NOT IN ('Canceled','PendingAvailability') AND f.transaction_type='Shipment' ''', (shop_id, day, account[1]))
             finance = list(cur.fetchall())
             cache = {}
+            first_ready = None
+            first_ready_loaded = False
 
             def estimate(line, qty):
+                nonlocal first_ready, first_ready_loaded
                 at = line['purchase_date'].replace(tzinfo=repo.BUSINESS_ZONE).astimezone(timezone.utc)
                 if at not in cache:
                     cache[at] = repo.snapshot(cur, account, at)
                 row, error = cache[at]
+                if error == 'price_snapshot_unavailable':
+                    if not first_ready_loaded:
+                        first_ready = repo.first_ready_snapshot(cur, account)
+                        first_ready_loaded = True
+                    if first_ready:
+                        row, error = first_ready, None
                 if error:
                     return repo.missing(qty, 'USD', error, row)
-                return resolve(payload=row['payload'], sku=line['seller_sku'], asin=line['asin'], at=at,
-                    quantity=qty, audience='B2B' if line['is_business_order'] else 'ALL', snapshot_id=row['id'])
+                later_snapshot = row['captured_at'].replace(tzinfo=timezone.utc) > at
+                result = resolve(payload=row['payload'], sku=line['seller_sku'], asin=line['asin'], at=at,
+                    quantity=qty, audience='B2B' if line['is_business_order'] else 'ALL', snapshot_id=row['id'],
+                    retrospective=later_snapshot)
+                result['evidence']['captured_at'] = row['captured_at']
+                if later_snapshot:
+                    result['reason_codes'].append('later_snapshot_estimate')
+                return result
 
             data = assemble(lines, finance, estimate)
             errors = []
