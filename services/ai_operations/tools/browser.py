@@ -128,7 +128,8 @@ def preview(name,body):
         end=parse_date(body['report_date'])
         if end>=datetime.now(timezone.utc).date():raise DomainError('请选择已结束的报表日期',422)
         pack,data=plans.build_data(managed['shop_id'],managed['asin'],str(end),
-            {'managed_id':managed['id'],'run_id':0,'run_date':datetime.now(daily_runner.BJ).date(),'now':daily_runner.clock()})
+            {'managed_id':managed['id'],'run_id':0,'run_date':datetime.now(daily_runner.BJ).date(),'now':daily_runner.clock()},
+            preview=True)
         if conversation_store.scope(data['content']['identity'])[1]!=key:raise DomainError('读取期间账户已变化，请刷新',409)
         session=conversation_store.peek_session(data['content']['identity'])
     if name=='read_chat_history' and not session.get('id'):

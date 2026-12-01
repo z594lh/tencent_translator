@@ -248,14 +248,12 @@ def build(data, asin, end):
     })
     result['content_hash'] = digest(result)
     result['generated_at'] = datetime.now(timezone.utc).isoformat()
-    size = len(dumps(result).encode('utf-8'))
-    if size > 2 * 1024 * 1024:
-        raise DomainError(model_text('facts.e03ecf96fc22'), 422)
-    result['size_bytes'] = size
+    result['size_bytes'] = len(dumps(result).encode('utf-8'))
     return result
 
 
-def preview(params):
+def load(params):
+    """读取并组装同一份事实，大小校验交由预览或正式归档入口处理。"""
     shop = positive_id(params.get('shop_id'), 'shop_id')
     asin = str(params.get('asin') or '').strip().upper()
     if not re.fullmatch(r'[A-Z0-9]{10}', asin):
@@ -268,3 +266,10 @@ def preview(params):
     with repo.session() as cur:
         data = repo.read(cur, shop, asin, end - timedelta(days=59), end)
     return build(data, asin, end)
+
+
+def preview(params):
+    pack = load(params)
+    if pack['size_bytes'] > 2 * 1024 * 1024:
+        raise DomainError(model_text('facts.e03ecf96fc22'), 422)
+    return pack

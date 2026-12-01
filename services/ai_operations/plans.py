@@ -1,6 +1,6 @@
 """真实DeepSeek分析→契约校验；已支持行动由正式接口执行。"""
 from .language import text as model_text
-from .language import freeze_build
+from .language import bind, freeze_build
 
 from contextlib import contextmanager
 import re
@@ -39,9 +39,9 @@ def lock(shop, asin):
 
 
 @freeze_build
-def build_data(shop, asin, report_date, management=None):
-    """预览和正式任务共用真实资料组包，只读本地数据，不创建会话或调用AI。"""
-    pack = facts.preview({'shop_id': shop, 'asin': asin, 'report_date': report_date})
+def _build_data(shop, asin, report_date, management, preview):
+    read_facts = facts.preview if preview else facts.load
+    pack = read_facts({'shop_id': shop, 'asin': asin, 'report_date': report_date})
     data = dataset.build(pack)
     from .tools import competitors, storage
     competitors.attach(data,management.get('now') if management else None)
@@ -58,8 +58,15 @@ def build_data(shop, asin, report_date, management=None):
         'ads':model_text('plans.55bc1260f946'),
         'keywords':model_text('plans.05b2c73b7fb0'),
         'history':model_text('plans.3d20f8addbb9')}
-    data['content_hash']=digest(data['content']);data['size_bytes']=len(dumps(data['content']).encode('utf8'))
-    if data['size_bytes']>dataset.MAX_INPUT_BYTES:raise DomainError(model_text('plans.3b488bbc0013'),422)
+    return pack, data
+
+
+def build_data(shop, asin, report_date, management=None, *, preview=False):
+    """只读组包。正式任务按整理后的冻结正文检查，工具预览另保留原事实包限制。"""
+    pack, data = _build_data(shop, asin, report_date, management, preview)
+    if data['size_bytes'] > dataset.MAX_INPUT_BYTES:
+        with bind(data['text_snapshot']['config']):
+            raise DomainError(model_text('plans.3b488bbc0013'), 422)
     return pack, data
 
 
