@@ -134,6 +134,8 @@ def _get_daily_refund(cursor, sid, report_date):
 
 def _estimated_selling_fees(cursor, sid, sku, quantity, sales):
     """统一原有未结算FBA/佣金估算，不改变费率优先级或成本公式。"""
+    if not quantity:
+        return Decimal(0), Decimal(0)
     cursor.execute("""SELECT fba_fee,commission_rate,real_fba_fee,real_commission_rate
         FROM amazon_product_fees WHERE shop_id=%s AND sku=%s LIMIT 1""", (sid, sku))
     row = cursor.fetchone()
@@ -151,7 +153,7 @@ def _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced):
     commission = sum((r['commission'] for r in priced['fees'].values()), Decimal(0))
     for sku, row in priced['unfinished'].items():
         quantities[sku] = quantities.get(sku, 0) + row['qty']
-        extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, row['qty'], row['sales'])
+        extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, row['fee_estimate_qty'], row['sales'])
         fba += extra_fba
         commission += extra_commission
     product_cost = Decimal(0)
@@ -386,7 +388,7 @@ def generate_sku_profit(report_date, shop_id=None, *, _price_days=None):
                             continue
 
                         # 销售数据 — 统一成交价入口，按SKU取实际及暂估商品净额
-                        unsettled = unsettled_sales_map.get(sku, {'qty': 0, 'sales': 0.0})
+                        unsettled = unsettled_sales_map.get(sku, {'qty': 0, 'fee_estimate_qty': 0, 'sales': 0.0})
                         unsettled_qty = unsettled['qty']
                         unsettled_sales_amount = Decimal(str(unsettled['sales']))
 
@@ -417,14 +419,14 @@ def generate_sku_profit(report_date, shop_id=None, *, _price_days=None):
                         fin_fba = Decimal(str(sku_fees.get(sku, {}).get('fba', 0)))
                         fin_comm = Decimal(str(sku_fees.get(sku, {}).get('commission', 0)))
                         if unsettled_qty > 0:
-                            extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, unsettled_qty, unsettled_sales_amount)
+                            extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, unsettled['fee_estimate_qty'], unsettled_sales_amount)
                             fba_fees = fin_fba + extra_fba
                             platform_fees = fin_comm + extra_commission
                         elif fin_fba > 0 or fin_comm > 0:
                             fba_fees = fin_fba
                             platform_fees = fin_comm
-                        elif total_qty > 0:
-                            profit_all = calculate_profit(sales_amount, total_qty, unit_costs, Decimal('0'), Decimal('0'))
+                        elif (fee_qty := total_qty - priced['financial_free_replacements'].get(sku, 0)) > 0:
+                            profit_all = calculate_profit(sales_amount, fee_qty, unit_costs, Decimal('0'), Decimal('0'))
                             fba_fees = profit_all.fba_fees
                             platform_fees = profit_all.commission
                         else:

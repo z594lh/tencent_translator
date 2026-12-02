@@ -435,6 +435,11 @@ def _parse_money(money_obj):
     return money_obj.get('CurrencyCode'), money_obj.get('Amount')
 
 
+def _order_flag(value):
+    """兼容订单列表把布尔值作为字符串返回的情况。"""
+    return int(value is True or (isinstance(value, str) and value.strip().lower() == 'true'))
+
+
 def sync_orders_to_db(shop_id, orders):
     """
     同步订单列表到数据库
@@ -656,7 +661,7 @@ def sync_orders_to_db(shop_id, orders):
                     default_ship.get('CountryCode'),
                     default_ship.get('Phone'),
                     default_ship.get('AddressType'),
-                    1 if order.get('IsBusinessOrder') else 0,
+                    _order_flag(order.get('IsBusinessOrder')),
                     1 if order.get('IsPrime') else 0,
                     1 if order.get('IsGlobalExpressEnabled') else 0,
                     1 if order.get('IsPremiumOrder') else 0,
@@ -664,7 +669,7 @@ def sync_orders_to_db(shop_id, orders):
                     1 if order.get('IsIBA') else 0,
                     1 if order.get('IsISPU') else 0,
                     1 if order.get('IsAccessPointOrder') else 0,
-                    1 if order.get('IsReplacementOrder') else 0,
+                    _order_flag(order.get('IsReplacementOrder')),
                     order.get('ReplacedOrderId'),
                     1 if order.get('IsEstimatedShipDateSet') else 0,
                     1 if order.get('HasRegulatedItems') else 0,

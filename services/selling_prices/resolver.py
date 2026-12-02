@@ -60,9 +60,15 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
     products = [p for p in payload.get('products',[]) if p.get('sku')==sku and p.get('asin')==asin]
     if len(products)!=1:
         return unavailable('product_identity_unconfirmed')
+    offers = [offer for offer in products[0].get('offers', []) if offer.get('currency') == currency]
+    # 企业专享报价是附加报价。没有配置时，企业买家也可以按公开报价购买。
+    offer_audience = audience
+    if audience == 'B2B' and not any(offer.get('audience') == 'B2B' for offer in offers):
+        offer_audience = 'ALL'
+        evidence['offer_audience'] = offer_audience
     base=[];sale=[]
-    for offer in products[0].get('offers',[]):
-        if offer.get('currency')!=currency or offer.get('audience','ALL')!=audience:
+    for offer in offers:
+        if offer.get('audience','ALL')!=offer_audience:
             continue
         bounds = {key: (offer[key].get('value') if isinstance(offer.get(key),dict) else offer.get(key))
                   for key in ('start_at','end_at') if key in offer}
@@ -149,6 +155,7 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
     if len(candidates)>1:return unavailable('promotion_stacking_unconfirmed')
     if candidates:source,price=candidates[0]
     return outcome(quantity,currency,money(price*quantity,currency),status='estimated',source=source,
+                   reasons=['business_standard_offer'] if offer_audience != audience else (),
                    evidence={**evidence,'base_price':base[0],'audience':audience})
 
 
@@ -184,7 +191,8 @@ def financial_amount(item, currency):
 
 def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=None,
             financial=None, payload=None, sku='', asin='', at=None, audience='ALL',
-            manual_price=None, mode='current', snapshot_id=None, retrospective=False):
+            manual_price=None, mode='current', snapshot_id=None, retrospective=False,
+            free_fba_replacement=False):
     """所有利润售价的公开规则入口：实际 > 订单 > 可确认活动暂估；人工假设独立。"""
     if type(quantity) is not int or quantity<=0:
         return outcome(quantity,currency,reasons=['invalid_quantity'])
@@ -193,6 +201,11 @@ def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=Non
         if price is None or price<=0:return outcome(quantity,currency,reasons=['invalid_scenario_price'])
         return outcome(quantity,currency,price*quantity,status='scenario',source='manual_assumption')
     if financial is not None:
+        # 补发财务行可能只返回明确的0合计。只识别补发，普通订单的净打款不能替代商品价。
+        total = financial.get('totalAmount') or {}
+        if (free_fba_replacement and not financial.get('breakdowns')
+                and number(total.get('currencyAmount')) == 0 and total.get('currencyCode') in (None, currency)):
+            return outcome(quantity, currency, Decimal(0), status='actual', source='fba_replacement_financial')
         amount,error=financial_amount(financial,currency)
         return outcome(quantity,currency,amount,status='actual' if error is None else 'unavailable',source='financial',reasons=[error] if error else [])
     if order_amount is not None:
@@ -200,6 +213,8 @@ def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=Non
         if amount is None or discount is None or discount<0 or amount<discount:
             return outcome(quantity,currency,reasons=['invalid_order_amount'])
         return outcome(quantity,currency,amount-discount,status='actual',source='order_item')
+    if free_fba_replacement:
+        return outcome(quantity, currency, Decimal(0), status='estimated', source='fba_replacement_order')
     if payload is None:return outcome(quantity,currency,reasons=['price_snapshot_unavailable'])
     return quote(payload,sku=sku,asin=asin,at=at,quantity=quantity,currency=currency,audience=audience,
                  snapshot_id=snapshot_id,retrospective=retrospective)

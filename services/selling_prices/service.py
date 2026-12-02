@@ -59,9 +59,19 @@ def shipments(rows):
     return list(groups.values())
 
 
+def _free_fba_replacement(line):
+    """用不同的原订单号佐证补发，旧布尔标记单独成立时不能认定免费。"""
+    original = line.get('replaced_order_id') or ''
+    return (line.get('is_replacement_order') == 1 and line.get('fulfillment_channel') == 'AFN'
+            and bool(re.fullmatch(r'\d{3}-\d{7}-\d{7}', original)) and original != line['amazon_order_id']
+            and line.get('order_total_amount') in (None, 0) and line['item_price_amount'] in (None, 0)
+            and line['promotion_discount_amount'] in (None, 0))
+
+
 def assemble(lines, finance_rows, estimate):
     """纯组装：按订单行/SKU匹配实际金额，部分发货仅补剩余数量，不复制ASIN收入。"""
     results = []; matched_qty = {}; fees = {}; financial_qty = {}; financial_sales = {}; unfinished = {}
+    financial_free_replacements = {}
     for frow in shipments(finance_rows):
         for index, item in enumerate(_json(frow['items_json'], [])):
             contexts = [x for x in item.get('contexts', []) if x.get('contextType') == 'ProductContext']
@@ -78,7 +88,12 @@ def assemble(lines, finance_rows, estimate):
                 raise PriceUnavailable('financial_order_line_ambiguous')
             line = candidates[0]; identity = line['id']
             matched_qty[identity] = matched_qty.get(identity, 0) + qty
-            result = resolve(financial=item, quantity=qty, currency='USD')
+            replacement = _free_fba_replacement(line)
+            result = resolve(financial=item, quantity=qty, currency='USD', free_fba_replacement=replacement)
+            if replacement and result['line_amount'] == 0:
+                financial_free_replacements[sku] = financial_free_replacements.get(sku, 0) + qty
+            if result['source'] == 'fba_replacement_financial':
+                result['evidence']['financial_item_total'] = item['totalAmount']
             result['evidence'].update(transaction_id=frow['transaction_id'], transaction_status=frow['transaction_status'], item_index=index)
             results.append((line, result, line['order_item_id']))
             financial_qty[sku] = financial_qty.get(sku, 0) + qty
@@ -96,6 +111,7 @@ def assemble(lines, finance_rows, estimate):
             raise PriceUnavailable('order_financial_quantity_mismatch')
         if not remaining:
             continue
+        replacement = _free_fba_replacement(line)
         if line['item_price_amount'] is not None:
             result = resolve(quantity=qty, order_amount=line['item_price_amount'], order_discount=line['promotion_discount_amount'])
             if line['item_price_currency_code'] != 'USD' or (line['promotion_discount_amount'] and line['promotion_discount_currency_code'] != 'USD'):
@@ -108,15 +124,20 @@ def assemble(lines, finance_rows, estimate):
                 result['status'] = 'estimated'
                 result['reason_codes'].append('partial_shipment_order_unit_estimate')
             result['evidence'].update(order_amount=line['item_price_amount'], order_discount=line['promotion_discount_amount'], ordered_quantity=qty)
+        elif replacement:
+            result = resolve(quantity=remaining, free_fba_replacement=True)
         else:
             result = estimate(line, remaining)
         results.append((line, result, line['order_item_id']))
-        entry = unfinished.setdefault(line['seller_sku'], {'qty':0, 'sales':Decimal(0)})
+        entry = unfinished.setdefault(line['seller_sku'], {'qty':0, 'fee_estimate_qty':0, 'sales':Decimal(0)})
         entry['qty'] += remaining
+        if not (replacement and result['line_amount'] == 0):
+            entry['fee_estimate_qty'] += remaining
         if result['line_amount'] is not None:
             entry['sales'] += result['line_amount']
 
     return {'results':results, 'financial_qty':financial_qty, 'financial_sales':financial_sales,
+            'financial_free_replacements':financial_free_replacements,
             'fees':fees, 'unfinished':unfinished, 'order_count':len({r['amazon_order_id'] for r in lines})}
 
 
@@ -130,7 +151,8 @@ def day_data(shop_id, day):
                 raise PriceUnavailable('report_currency_not_supported')
             cur.execute('''SELECT oi.id,oi.amazon_order_id,oi.order_item_id,oi.seller_sku,oi.asin,
                 oi.quantity_ordered,oi.quantity_shipped,oi.item_price_amount,oi.item_price_currency_code,
-                oi.promotion_discount_amount,oi.promotion_discount_currency_code, o.purchase_date,o.is_business_order
+                oi.promotion_discount_amount,oi.promotion_discount_currency_code, o.purchase_date,o.is_business_order,
+                o.is_replacement_order,o.replaced_order_id,o.fulfillment_channel,o.order_total_amount
                 FROM amazon_orders o JOIN amazon_order_items oi ON o.shop_id=oi.shop_id AND o.amazon_order_id=oi.amazon_order_id
                 WHERE o.shop_id=%s AND DATE(o.purchase_date)=%s AND o.marketplace_id=%s AND oi.marketplace_id=%s
                 AND o.order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, day, account[1], account[1]))
@@ -177,6 +199,10 @@ def day_data(shop_id, day):
             for line, result, identifier in data['results']:
                 result['evidence'].update(ordered_at=line['purchase_date'].replace(tzinfo=repo.BUSINESS_ZONE).isoformat(),
                     asin=line['asin'], audience='B2B' if line['is_business_order'] else 'ALL')
+                if result['source'] in ('fba_replacement_financial', 'fba_replacement_order'):
+                    result['evidence'].update(is_replacement_order=line['is_replacement_order'],
+                        has_distinct_original_order=True, fulfillment_channel=line['fulfillment_channel'],
+                        order_total_amount=line['order_total_amount'])
                 repo.audit(cur, account, line['amazon_order_id'], identifier, line['seller_sku'], day, result)
                 if result['status'] == 'unavailable':
                     errors.append(line['seller_sku'] + ':' + ','.join(result['reason_codes']))
