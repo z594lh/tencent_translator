@@ -1,8 +1,39 @@
 """只读采集亚马逊活动及完整报价，失败不发布残缺版本，不自动重放写操作。"""
+import random
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
+from requests.exceptions import HTTPError
+
 ROOT = '/promotions/2025-12-01/promotions'
+
+
+def _retry_throttled(request, pause, interval):
+    """只对被限流的只读请求重试，保留同一页游标与正常请求间隔。"""
+    for attempt in range(3):
+        try:
+            return request()
+        except HTTPError as error:
+            response = error.response
+            if response is None or response.status_code != 429 or attempt == 2:
+                raise
+            value = response.headers.get('Retry-After', '').strip()
+            retry_after = 0
+            if value.isascii() and value.isdecimal():
+                if len(value) >= 10:
+                    raise
+                retry_after = int(value)
+            elif value:
+                try:
+                    retry_at = parsedate_to_datetime(value)
+                    retry_after = (retry_at.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            if retry_after > 60:
+                raise
+            pause(max(retry_after, interval * 2 ** attempt + random.uniform(0, 1)))
 
 
 def token(page):
@@ -23,8 +54,8 @@ def collect(client, market, *, pause=time.sleep):
         nonlocal last
         if last is not None:
             pause(max(0, 10.1 - (time.monotonic() - last)))
+        result = _retry_throttled(lambda: client._request('GET', path, params=params), pause, 10.1)
         last = time.monotonic()
-        result = client._request('GET', path, params=params)
         if not isinstance(result, dict) or result.get('errors'):
             raise ValueError('invalid_promotion_response')
         return result
@@ -91,7 +122,9 @@ def collect_products(client, market, *, pause=time.sleep):
     """直接读取Listing完整属性排期，避免将扁平报价的父级日期当成促销排期。"""
     rows = []; seen = set(); next_page = None; total = None
     while True:
-        response = client.get_listings_items(included_data=['summaries','attributes'], page_size=20, next_token=next_page)
+        response = _retry_throttled(
+            lambda: client.get_listings_items(included_data=['summaries','attributes'], page_size=20, next_token=next_page),
+            pause, 3.0)
         if not isinstance(response.get('items'), list):
             raise ValueError('incomplete_listing_prices')
         count = response.get('numberOfResults')

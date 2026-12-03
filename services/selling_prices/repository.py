@@ -46,6 +46,51 @@ def first_ready_snapshot(cur, account):
     return row
 
 
+def next_ready_snapshot(cur, account, at):
+    """只取下单后四小时内最早的完整版本，用于核对失败前后的报价。"""
+    cur.execute("""SELECT id,captured_at,payload_json FROM amazon_selling_price_snapshots
+        WHERE shop_id=%s AND marketplace_id=%s AND credential_group_id=%s AND region=%s
+        AND status='ready' AND captured_at>%s AND captured_at<=%s AND captured_at<=UTC_TIMESTAMP(6)
+        ORDER BY captured_at,id LIMIT 1""",
+        (*account, at.replace(tzinfo=None), (at + MAX_SNAPSHOT_AGE).replace(tzinfo=None)))
+    row = cur.fetchone()
+    if row:
+        load_payload(row)
+    return row
+
+
+def load_payload(row):
+    if 'payload' not in row:
+        row['payload'] = json.loads(row.pop('payload_json'))
+    return row
+
+
+def listing_offer(cur, account, sku, asin):
+    """仅取本店同站点、同 SKU 和 ASIN 的 Listing 报价属性。"""
+    cur.execute("""SELECT attributes_json,sync_time FROM amazon_listings
+        WHERE shop_id=%s AND marketplace_id=%s AND BINARY sku=BINARY %s AND BINARY asin=BINARY %s
+        AND is_deleted=0 LIMIT 2""", (*account[:2], sku, asin))
+    rows = cur.fetchall()
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    try:
+        attributes = json.loads(row['attributes_json'] or '{}')
+    except (ValueError, TypeError):
+        return None
+    offers = attributes.get('purchasable_offer') if isinstance(attributes, dict) else None
+    if not isinstance(offers, list) or any(not isinstance(offer, dict) for offer in offers):
+        return None
+    offers = [offer for offer in offers if offer.get('marketplace_id', account[1]) == account[1]]
+    return {'products': [{'sku': sku, 'asin': asin, 'offers': offers}]}, row['sync_time']
+
+
+def snapshot_is_fresh(row, at):
+    started_at = instant(row['payload'].get('started_at'))
+    captured_at = row['captured_at'].replace(tzinfo=timezone.utc)
+    return at - min(started_at or captured_at, captured_at) <= MAX_SNAPSHOT_AGE
+
+
 def snapshot(cur, account, at):
     row = snapshot_record(cur, account, at)
     if not row:
@@ -54,9 +99,8 @@ def snapshot(cur, account, at):
         return row, 'price_sync_failed'
     if at - row['captured_at'].replace(tzinfo=timezone.utc) > MAX_SNAPSHOT_AGE:
         return row, 'price_snapshot_stale'
-    row['payload'] = json.loads(row.pop('payload_json'))
-    began = instant(row['payload'].get('started_at'))
-    if began is not None and at - began > MAX_SNAPSHOT_AGE:
+    load_payload(row)
+    if not snapshot_is_fresh(row, at):
         return row, 'price_snapshot_stale'
     return row, None
 

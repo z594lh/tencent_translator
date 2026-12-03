@@ -45,6 +45,15 @@ def run_daily(start=None, end=None):
             result = generate_business_daily(report_date)
             if result['shops_processed']:
                 print(f"[{now_str}] [Cron] 经营日报和SKU利润 {report_date} 已处理 {result['shops_processed']} 家店铺")
+                for shop, pricing in result['pricing_warnings'].items():
+                    if pricing['sync_gap_estimates'] or pricing['catalog_estimates']:
+                        print(f"[{now_str}] [Cron] {report_date} shop={shop} 取价暂估"
+                              f"：同步缺口核对 {pricing['sync_gap_estimates']} 行，Listing 报价 {pricing['catalog_estimates']} 行")
+                    missing = pricing['missing_prices']
+                    if missing:
+                        sku_sample = '、'.join(sorted(missing)[:10])
+                        print(f"[{now_str}] [Cron] {report_date} shop={shop} 报表为部分数据"
+                              f"：{len(missing)} 个 SKU 共 {sum(missing.values())} 件缺价，未计入销售额。SKU {sku_sample}")
             else:
                 print(f"[{now_str}] [Cron] 经营日报 {report_date} 跳过：没有启用的店铺")
         except Exception as e:

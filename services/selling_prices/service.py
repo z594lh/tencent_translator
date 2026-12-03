@@ -141,8 +141,44 @@ def assemble(lines, finance_rows, estimate):
             'fees':fees, 'unfinished':unfinished, 'order_count':len({r['amazon_order_id'] for r in lines})}
 
 
+def _report_quote(line, qty, at, payload, snapshot=None, *, standard_only=False):
+    """报表暂估均按下单时刻计算，降级时可只验证 Listing 报价。"""
+    if standard_only:
+        offer_fields = {'audience', 'currency', 'start_at', 'end_at', 'our_price'}
+        payload = {'products': [
+            {**product, 'offers': [{k: v for k, v in offer.items() if k in offer_fields}
+                                  for offer in product['offers']]}
+            for product in payload.get('products', [])
+            if product['sku'] == line['seller_sku'] and product['asin'] == line['asin']
+        ]}
+    return resolve(payload=payload, sku=line['seller_sku'], asin=line['asin'], at=at,
+                   quantity=qty, audience='B2B' if line['is_business_order'] else 'ALL',
+                   snapshot_id=snapshot['id'] if snapshot else None,
+                   retrospective=bool(snapshot and snapshot['captured_at'].replace(tzinfo=timezone.utc) > at))
+
+
+def _matching_quotes(first, second):
+    return (first['status'] == second['status'] == 'estimated'
+            and first['line_amount'] == second['line_amount']
+            and first['source'] == second['source']
+            and {k: v for k, v in first['evidence'].items() if k != 'snapshot_id'}
+            == {k: v for k, v in second['evidence'].items() if k != 'snapshot_id'})
+
+
+def _catalog_quote(line, qty, at, payload, evidence):
+    """先用有明确排期的 Listing 优惠价，无可用优惠价时再取基础售价。"""
+    catalog = {'products': payload.get('products', [])}
+    result = _report_quote(line, qty, at, catalog)
+    if result['status'] == 'unavailable':
+        result = _report_quote(line, qty, at, catalog, standard_only=True)
+    if result['status'] == 'estimated':
+        result['reason_codes'].append('report_catalog_estimate')
+        result['evidence'].update(evidence)
+    return result
+
+
 def day_data(shop_id, day):
-    """先冻结并提交取价审计，再交给各报表复用；缺价仅留证据，不写虚假零利润。"""
+    """冻结取价审计供报表复用。暂估资料缺失时生成已知金额小计。"""
     conn = get_db_connection()
     try:
         with conn.cursor() as cur:
@@ -167,35 +203,78 @@ def day_data(shop_id, day):
                 WHERE o.shop_id=%s AND DATE(o.purchase_date)=%s AND f.marketplace_id=%s
                 AND o.order_status NOT IN ('Canceled','PendingAvailability') AND f.transaction_type='Shipment' ''', (shop_id, day, account[1]))
             finance = list(cur.fetchall())
-            cache = {}
+            snapshots = {}
+            listing_offers = {}
             first_ready = None
             first_ready_loaded = False
 
             def estimate(line, qty):
                 nonlocal first_ready, first_ready_loaded
                 at = line['purchase_date'].replace(tzinfo=repo.BUSINESS_ZONE).astimezone(timezone.utc)
-                if at not in cache:
-                    cache[at] = repo.snapshot(cur, account, at)
-                row, error = cache[at]
+                if at not in snapshots:
+                    snapshots[at] = repo.snapshot(cur, account, at)
+                row, error = snapshots[at]
+                result = None
                 if error == 'price_snapshot_unavailable':
                     if not first_ready_loaded:
                         first_ready = repo.first_ready_snapshot(cur, account)
                         first_ready_loaded = True
                     if first_ready:
                         row, error = first_ready, None
-                if error:
-                    return repo.missing(qty, 'USD', error, row)
-                later_snapshot = row['captured_at'].replace(tzinfo=timezone.utc) > at
-                result = resolve(payload=row['payload'], sku=line['seller_sku'], asin=line['asin'], at=at,
-                    quantity=qty, audience='B2B' if line['is_business_order'] else 'ALL', snapshot_id=row['id'],
-                    retrospective=later_snapshot)
-                result['evidence']['captured_at'] = row['captured_at']
-                if later_snapshot:
-                    result['reason_codes'].append('later_snapshot_estimate')
-                return result
+                if not error:
+                    result = _report_quote(line, qty, at, row['payload'], row)
+                    result['evidence']['captured_at'] = row['captured_at']
+                    if row['captured_at'].replace(tzinfo=timezone.utc) > at:
+                        result['reason_codes'].append('later_snapshot_estimate')
+                    if result['status'] == 'estimated':
+                        return result
+
+                # 失败记录保留在审计中，完整历史报价仍可用作暂估。
+                available = row
+                failure = repo.missing(qty, 'USD', error, row) if error else result
+                if error == 'price_sync_failed':
+                    available = repo.snapshot_record(cur, account, at, ready_only=True)
+                    if available:
+                        repo.load_payload(available)
+                        after = repo.next_ready_snapshot(cur, account, at) if repo.snapshot_is_fresh(available, at) else None
+                        if after:
+                            before_quote = _report_quote(line, qty, at, available['payload'], available)
+                            after_quote = _report_quote(line, qty, at, after['payload'], after)
+                            if _matching_quotes(before_quote, after_quote):
+                                before_quote['reason_codes'].append('report_sync_gap_estimate')
+                                before_quote['evidence'].update(
+                                    captured_at=available['captured_at'], verified_snapshot_id=after['id'],
+                                    verified_captured_at=after['captured_at'], failed_snapshot_id=row['id'],
+                                    sync_error_code=row['error_code'])
+                                return before_quote
+
+                fallback_evidence = {'quote_gap_reasons': failure['reason_codes'].copy(),
+                                     'failed_snapshot_id': row['id'] if error == 'price_sync_failed' else None,
+                                     'sync_error_code': row.get('error_code') if row else None}
+                if available:
+                    repo.load_payload(available)
+                    quoted = _catalog_quote(line, qty, at, available['payload'],
+                                            {**fallback_evidence, 'snapshot_id': available['id'],
+                                             'captured_at': available['captured_at']})
+                    if quoted['status'] == 'estimated':
+                        return quoted
+
+                key = (line['seller_sku'], line['asin'])
+                if key not in listing_offers:
+                    listing_offers[key] = repo.listing_offer(cur, account, *key)
+                listing = listing_offers[key]
+                if listing:
+                    offers, synced_at = listing
+                    quoted = _catalog_quote(line, qty, at, offers,
+                                            {**fallback_evidence, 'listing_synced_at': synced_at})
+                    if quoted['status'] == 'estimated':
+                        return quoted
+                failure['reason_codes'].append('report_price_unavailable')
+                return failure
 
             data = assemble(lines, finance, estimate)
             errors = []
+            warnings = {'catalog_estimates': 0, 'sync_gap_estimates': 0, 'missing_prices': {}}
             for line, result, identifier in data['results']:
                 result['evidence'].update(ordered_at=line['purchase_date'].replace(tzinfo=repo.BUSINESS_ZONE).isoformat(),
                     asin=line['asin'], audience='B2B' if line['is_business_order'] else 'ALL')
@@ -204,8 +283,18 @@ def day_data(shop_id, day):
                         has_distinct_original_order=True, fulfillment_channel=line['fulfillment_channel'],
                         order_total_amount=line['order_total_amount'])
                 repo.audit(cur, account, line['amazon_order_id'], identifier, line['seller_sku'], day, result)
-                if result['status'] == 'unavailable':
-                    errors.append(line['seller_sku'] + ':' + ','.join(result['reason_codes']))
+                reasons = result['reason_codes']
+                if 'report_sync_gap_estimate' in reasons:
+                    warnings['sync_gap_estimates'] += 1
+                elif 'report_catalog_estimate' in reasons:
+                    warnings['catalog_estimates'] += 1
+                elif 'report_price_unavailable' in reasons:
+                    sku = line['seller_sku']
+                    missing = warnings['missing_prices']
+                    missing[sku] = missing.get(sku, 0) + result['quantity']
+                elif result['status'] == 'unavailable':
+                    errors.append(line['seller_sku'] + ':' + ','.join(reasons))
+            data['pricing_warnings'] = warnings
         conn.commit()
         if errors:
             raise PriceUnavailable(';'.join(errors[:10]))
@@ -223,6 +312,7 @@ def sync(shop_id):
     from .promotions import collect, collect_products
     conn = get_db_connection(); locked = False; account = None
     lock = 'selling_price_sync:' + str(shop_id)
+    stage = 'account'
     try:
         with conn.cursor() as cur:
             account = repo.scope(cur, shop_id)
@@ -236,8 +326,11 @@ def sync(shop_id):
             raise ValueError('selling_price_client_scope_mismatch')
         # 不把采集结束才得到的资料回推到采集前的订单；版本保留整个观察区间。
         started = datetime.now(timezone.utc).replace(tzinfo=None)
+        stage = 'promotions'
         promotions = collect(client, account[1])
+        stage = 'listings'
         products = collect_products(client, account[1])
+        stage = 'publish'
         payload = {'promotions':promotions, 'products':products, 'started_at':started.isoformat() + 'Z',
                    'completed_at':datetime.now(timezone.utc).isoformat()}
         with conn.cursor() as cur:
@@ -254,10 +347,10 @@ def sync(shop_id):
             code = str(exc)
         if account and locked:
             with conn.cursor() as cur:
-                repo.save_snapshot(cur, account, {}, 'failed', code)
+                repo.save_snapshot(cur, account, {'stage': stage}, 'failed', code)
             conn.commit()
-        # 不将原平台异常（可能含请求内容）写进命令输出或网页。
-        raise PriceUnavailable('selling_price_sync_failed:' + code) from None
+        # 只披露阶段与原因码，避免输出原始平台回包。
+        raise PriceUnavailable(f'selling_price_sync_failed:{code}:stage={stage}') from None
     finally:
         if locked:
             with conn.cursor() as cur:

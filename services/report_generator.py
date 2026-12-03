@@ -169,13 +169,16 @@ def _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced):
     refund = _get_daily_refund(cursor, sid, report_date) if has_finance else Decimal(0)
     total_cost = product_cost + headway + fba + commission + ads + refund
     profit = sales - total_cost
+    status = ('partial' if priced['unfinished'] else 'settled') if has_finance else 'estimated'
+    if priced['pricing_warnings']['missing_prices']:
+        status = 'partial'
     return {'total_sales':sales, 'order_count':priced['order_count'], 'sku_count':len(quantities),
             'total_product_cost':product_cost, 'total_headway':headway, 'total_fba_fees':fba,
             'total_commission':commission, 'ad_cost':ads, 'refund_amount':refund,
             'refund_rate':refund/sales if sales > 0 else Decimal(0), 'total_cost':total_cost,
             'gross_profit':profit, 'gross_profit_rate':profit/sales if sales > 0 else Decimal(0),
             'headway_ratio':headway/sales if sales > 0 else Decimal(0),
-            'data_status':('partial' if priced['unfinished'] else 'settled') if has_finance else 'estimated'}
+            'data_status':status}
 
 
 def _upsert_daily_report(cursor, sid, report_date, d):
@@ -228,7 +231,7 @@ def generate_business_daily(report_date, shop_id=None):
 
     详细:
       - 收入优先财务商品本金、订单净额，再按当时完整报价/促销快照暂估
-      - 无法确认成交价时保留取价审计，不用0生成报表
+      - 缺少暂估资料时记录缺价并标记部分数据；销售额仅汇总已知金额
       - 按请求日期重算，不设成交价生效日
       - 幂等: ON DUPLICATE KEY UPDATE，重复调用安全
       - settled 模式会覆盖同日的 estimated 数据
@@ -285,7 +288,8 @@ def generate_business_daily(report_date, shop_id=None):
         generate_sku_profit(report_date, shop_id, _price_days=price_days)
 
         return {"status": "success" if price_days else "skipped", "affected_rows": total_affected,
-                "shops_processed": len(price_days)}
+                "shops_processed": len(price_days),
+                "pricing_warnings": {sid: priced['pricing_warnings'] for sid, priced in price_days.items()}}
     finally:
         conn.close()
 
@@ -398,9 +402,8 @@ def generate_sku_profit(report_date, shop_id=None, *, _price_days=None):
                         # 总销量用 SKU 维度（与 fba_fees/platform_fees/sales_amount 口径一致）
                         total_qty = sku_settled_qty.get(sku, 0) + unsettled_qty
 
-                        avg_price = Decimal('0')
-                        if total_qty > 0 and sales_amount > 0:
-                            avg_price = sales_amount / total_qty
+                        priced_qty = total_qty - priced['pricing_warnings']['missing_prices'].get(sku, 0)
+                        avg_price = sales_amount / priced_qty if priced_qty > 0 else Decimal(0)
 
                         # 广告数据
                         ad_data = ad_map.get(asin, {})
