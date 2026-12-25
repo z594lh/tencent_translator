@@ -18,7 +18,7 @@
   售价反推利润率（适用于定价模块）。
 """
 
-import json
+from services.inbound.shipping import latest_waybill
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
@@ -342,103 +342,34 @@ def get_unit_costs_with_api(cursor, seller_sku: str, exchange_rate: Decimal,
     return result
 
 
-def get_headway_allocation(cursor, seller_sku: str) -> Tuple[Decimal, Decimal, dict]:
-    """
-    计算单个 SKU 的头程运费分摊。
-    返回 (headway_cny, headway_usd, detail_dict)
-
-    计算逻辑：
-      1. 找到包含该 SKU 的最新有效货件（排除 CANCELLED，跳过 shipment_id 为空的箱子记录）。
-         "最新"按该货件绑定运单的创建时间(created_at)倒序，时间相同按 shipment_id 升序兜底。
-      2. 读取该货件绑定的运单总费用(CNY)。
-      3. 读取该货件绑定的运单计费总重量(KG)（货代为准，可能为实重或泡重；
-         运单无重量时回退为按该货件下所有箱子重量求和）。
-      4. 读取产品表该 SKU 的单件重量(KG)。
-      5. 单件头程(CNY) = 运单总费用 * SKU单件重量 / 货件总重量
-      6. headway_usd = headway_cny * 汇率（汇率由调用方提供，避免在此再次查表）
-    """
-    like_pattern = f'%"msku": "{seller_sku}"%'
-    # shipment_id 为空的箱子是计划/包裹级的历史脏数据，无法对应货件与运单，必须过滤；
-    # 排序用运单创建时间，避免同一计划内 s.sync_time 完全相同导致结果随机
-    cursor.execute(
-        """
-        SELECT DISTINCT b.shipment_id, w.created_at AS waybill_created_at
-        FROM amazon_inbound_plan_boxes b
-        INNER JOIN amazon_inbound_shipments s
-            ON b.inbound_plan_id = s.inbound_plan_id AND s.shop_id = b.shop_id
-        LEFT JOIN logistics_waybills w
-            ON w.shipment_id = b.shipment_id
-        WHERE b.items_json LIKE %s
-          AND s.status != 'CANCELLED'
-          AND b.shipment_id IS NOT NULL AND b.shipment_id <> ''
-        ORDER BY w.created_at IS NULL, w.created_at DESC, b.shipment_id ASC
-        LIMIT 1
-        """,
-        (like_pattern,),
-    )
-    row = cursor.fetchone()
-    if not row:
-        return (
-            Decimal("0"),
-            Decimal("0"),
-            {"note": "未找到有效货件", "shipment_id": None},
-        )
-    shipment_id = row["shipment_id"]
-
-    # 货件下该 SKU 总数量（仅用于明细展示，不参与分摊公式）
-    cursor.execute(
-        "SELECT items_json FROM amazon_inbound_plan_boxes WHERE shipment_id = %s",
-        (shipment_id,),
-    )
-    boxes = cursor.fetchall()
-    total_qty = 0
-    for box in boxes:
-        items = json.loads(box.get("items_json") or "[]")
-        if isinstance(items, list):
-            for it in items:
-                if it.get("msku") == seller_sku:
-                    total_qty += int(it.get("quantity") or 0)
-
-    # 运单总费用 + 计费总重量
-    cursor.execute(
-        """
-        SELECT total_cost_cny, total_weight_kg FROM logistics_waybills
-        WHERE shipment_id = %s ORDER BY created_at DESC LIMIT 1
-        """,
-        (shipment_id,),
-    )
-    waybill = cursor.fetchone()
-    if not waybill or waybill.get("total_cost_cny") is None:
-        return (
-            Decimal("0"),
-            Decimal("0"),
-            {"note": "货件未绑定运单", "shipment_id": shipment_id},
-        )
+def get_headway_allocation(cursor, seller_sku: str, shop_id=None) -> Tuple[Decimal, Decimal, dict]:
+    """返回单件头程人民币、SKU 单件重量和实际参与计算的运单依据。"""
+    waybill = latest_waybill(cursor, seller_sku, shop_id)
+    if not waybill:
+        return Decimal("0"), Decimal("0"), {"note": "未找到有效货件及对应运单", "shipment_id": None}
+    shipment_id = waybill["shipment_confirmation_id"]
+    total_qty = int(waybill["packed"])
+    if waybill["total_cost_cny"] is None:
+        return Decimal("0"), Decimal("0"), {"note": "运单费用缺失", "shipment_id": shipment_id}
     total_cost_cny = Decimal(str(waybill["total_cost_cny"]))
-
-    # 货件总重量：优先取运单计费重量（货代为准，实重或泡重）；
-    # 运单重量缺失/为0时，回退为货件下所有箱子重量求和
     total_weight_source = "waybill"
-    total_weight_kg = Decimal(str(waybill["total_weight_kg"])) if waybill.get("total_weight_kg") else Decimal("0")
+    total_weight_kg = Decimal(str(waybill["total_weight_kg"] or 0))
     if total_weight_kg <= 0:
         total_weight_source = "boxes_sum"
+        total_weight_kg = Decimal("0")
         cursor.execute(
-            "SELECT weight_value, weight_unit FROM amazon_inbound_plan_boxes WHERE shipment_id = %s",
-            (shipment_id,),
+            """SELECT weight_value,weight_unit,quantity FROM amazon_inbound_boxes
+               WHERE shop_id=%s AND shipment_id=%s""",
+            (waybill["shop_id"], waybill["shipment_id"]),
         )
-        boxes = cursor.fetchall()
-        for box in boxes:
-            w = Decimal(str(box.get("weight_value") or 0))
-            unit = (box.get("weight_unit") or "").upper()
-            if unit == "LB":
-                w = w * _LB_TO_KG
-            total_weight_kg += w
+        for box in cursor.fetchall():
+            weight = Decimal(str(box["weight_value"] or 0))
+            unit = (box["weight_unit"] or "").upper()
+            if weight <= 0 or unit not in ("LB", "KG"):
+                return Decimal("0"), Decimal("0"), {"note": "箱重缺失或单位未知", "shipment_id": shipment_id}
+            total_weight_kg += weight * box["quantity"] * (_LB_TO_KG if unit == "LB" else 1)
     if total_weight_kg <= 0:
-        return (
-            Decimal("0"),
-            Decimal("0"),
-            {"note": "货件总重量为0", "shipment_id": shipment_id},
-        )
+        return Decimal("0"), Decimal("0"), {"note": "货件总重量为0", "shipment_id": shipment_id}
 
     # SKU 单件重量
     cursor.execute(
@@ -460,6 +391,9 @@ def get_headway_allocation(cursor, seller_sku: str) -> Tuple[Decimal, Decimal, d
     detail = {
         "shipment_id": shipment_id,
         "total_qty_in_shipment": total_qty,
+        "shop_id": waybill["shop_id"],
+        "internal_shipment_id": waybill["shipment_id"],
+        "waybill_id": waybill["waybill_id"],
         "waybill_total_cost_cny": float(total_cost_cny),
         "shipment_total_weight_kg": float(total_weight_kg),
         "total_weight_source": total_weight_source,
@@ -469,12 +403,12 @@ def get_headway_allocation(cursor, seller_sku: str) -> Tuple[Decimal, Decimal, d
     return unit_headway_cny, sku_weight_kg, detail
 
 
-def get_unit_headway_cost(cursor, seller_sku: str, exchange_rate: Decimal) -> Tuple[Decimal, dict]:
+def get_unit_headway_cost(cursor, seller_sku: str, exchange_rate: Decimal, shop_id=None) -> Tuple[Decimal, dict]:
     """
     计算单个 SKU 的单件头程成本（USD）。
     这是报表模块最常用的快捷入口。
     """
-    headway_cny, sku_weight_kg, detail = get_headway_allocation(cursor, seller_sku)
+    headway_cny, sku_weight_kg, detail = get_headway_allocation(cursor, seller_sku, shop_id)
     headway_usd = headway_cny * exchange_rate
     detail["headway_cny"] = float(headway_cny)
     detail["headway_usd"] = float(headway_usd)
@@ -545,7 +479,7 @@ def get_unit_costs(cursor, seller_sku: str, exchange_rate: Optional[Decimal] = N
     result.sources["purchase_cost"] = purchase_src
 
     # 头程分摊
-    headway_cny, _, headway_detail = get_headway_allocation(cursor, seller_sku)
+    headway_cny, _, headway_detail = get_headway_allocation(cursor, seller_sku, shop_id)
     result.headway_cost_cny = headway_cny
     result.headway_cost_usd = headway_cny * exchange_rate
     result.sources["headway"] = headway_detail

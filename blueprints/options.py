@@ -20,6 +20,7 @@
 注意：响应统一为 {status, data: [...]}，无分页，字段名与原端点一致。
 """
 from flask import Blueprint, request, jsonify
+from services.inbound.shipping import VALID, UNAMBIGUOUS
 from services.mysql_service import get_db_connection
 
 options_bp = Blueprint('options', __name__, url_prefix='/api/options')
@@ -176,16 +177,13 @@ def option_amazon_shipments():
         conn = _get_conn()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT
-                        b.shipment_confirmation_id as shipment_id,
-                        MAX(a.inbound_plan_id) AS inbound_plan_id,
-                        MAX(b.name) AS shipment_name,
-                        MAX(a.status) AS shipment_status,
-                        MAX(b.destination_warehouse_id) as destination_fulfillment_center_id
-                    FROM amazon_inbound_shipments a
-                    INNER JOIN amazon_inbound_shipments_detail b ON a.inbound_plan_id = b.inbound_plan_id
-                    GROUP BY b.shipment_confirmation_id
+                cursor.execute(f"""
+                    SELECT s.shop_id,s.shipment_confirmation_id shipment_id,s.inbound_plan_id,
+                           s.name shipment_name,s.status shipment_status,
+                           s.destination_warehouse_id destination_fulfillment_center_id
+                    FROM amazon_inbound_shipments s JOIN amazon_inbound_plans p USING(shop_id,inbound_plan_id)
+                    WHERE {VALID} AND {UNAMBIGUOUS}
+                    ORDER BY p.created_at DESC,s.shipment_confirmation_id
                 """)
                 return jsonify({"status": "success", "data": cursor.fetchall()})
         finally:
@@ -204,15 +202,14 @@ def option_amazon_inbound_plans():
         conn = _get_conn()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT a.inbound_plan_id, MAX(c.name) AS name
-                    FROM amazon_inbound_plans a
-                    INNER JOIN amazon_inbound_shipments b ON a.inbound_plan_id = b.inbound_plan_id
-                    INNER JOIN amazon_inbound_shipments_detail c ON b.inbound_plan_id = c.inbound_plan_id
-                    WHERE a.created_at > DATE_SUB(NOW(), INTERVAL 2 MONTH)
-                      AND a.status != 'CANCELLED'
-                    GROUP BY a.inbound_plan_id
-                """)
+                cursor.execute(f"""
+                    SELECT p.shop_id,p.inbound_plan_id,p.name
+                    FROM amazon_inbound_plans p
+                    WHERE p.shop_id=%s AND EXISTS (
+                        SELECT 1 FROM amazon_inbound_shipments s
+                        WHERE s.shop_id=p.shop_id AND s.inbound_plan_id=p.inbound_plan_id AND {VALID})
+                    ORDER BY p.created_at DESC,p.inbound_plan_id
+                """, (request.args.get("shop_id", type=int),))
                 return jsonify({"status": "success", "data": cursor.fetchall()})
         finally:
             conn.close()

@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 
 from flask import Blueprint, request, jsonify, send_file
 from blueprints.user_auth import login_required, permission_required
+from services.inbound.shipping import VALID, shipments_for_plan as _get_shipments_by_inbound_plan
 from services.mysql_service import get_db_connection
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment, Font, Border, Side
@@ -428,8 +429,8 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
     简介: 根据店铺和货件 ID 查询箱规、关联产品信息，组装为模板填充用的数据结构。
 
     详细:
-      1. 从 amazon_inbound_shipments_detail 获取仓库编号和 Amazon 参考号
-      2. 从 amazon_inbound_plan_boxes 获取所有箱规（含 items_json）
+      1. 按店铺和 FBA 确认号获取仓库和参考号
+      2. 按内部货件 ID 查询箱规及实装商品行
       3. 收集所有 msku，批量查询 products 表获取产品详情
       4. 逐箱逐 item 计算总数量和总货值，整合返回
 
@@ -442,33 +443,26 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
     try:
         with conn.cursor() as cursor:
             cursor.execute(
-                "SELECT destination_warehouse_id, amazon_reference_id FROM amazon_inbound_shipments_detail WHERE shop_id = %s AND shipment_confirmation_id = %s",
+                f"""SELECT s.shipment_id,s.destination_warehouse_id,s.amazon_reference_id,s.destination_address_json
+                    FROM amazon_inbound_shipments s JOIN amazon_inbound_plans p USING(shop_id,inbound_plan_id)
+                    WHERE s.shop_id=%s AND s.shipment_confirmation_id=%s AND {VALID}""",
                 (shop_id, shipment_id),
             )
             shipment_row = cursor.fetchone()
             warehouse_id = shipment_row["destination_warehouse_id"] if shipment_row else ""
             amazon_reference_id = shipment_row["amazon_reference_id"] if shipment_row else ""
 
+            if not shipment_row:
+                return warehouse_id, []
+            address = json.loads(shipment_row["destination_address_json"] or "{}") or {}
             cursor.execute(
-                """SELECT * FROM amazon_inbound_plan_boxes
-                   WHERE shop_id = %s AND shipment_id = %s
-                   ORDER BY id ASC""",
-                (shop_id, shipment_id),
+                """SELECT b.*,i.sku msku,i.quantity units,i.asin,i.fnsku
+                   FROM amazon_inbound_boxes b JOIN amazon_inbound_box_items i ON i.box_row_id=b.id
+                   WHERE b.shop_id=%s AND b.shipment_id=%s ORDER BY b.box_id,b.id,i.id""",
+                (shop_id, shipment_row["shipment_id"]),
             )
             boxes = cursor.fetchall()
-
-            if not boxes:
-                return warehouse_id, []
-
-            msku_set = set()
-            box_items = []
-            for box in boxes:
-                items = json.loads(box["items_json"] or "[]")
-                for item in items:
-                    msku = item.get("msku")
-                    if msku:
-                        msku_set.add(msku)
-                    box_items.append((box, item))
+            msku_set = {box["msku"] for box in boxes}
 
             product_map = {}
             if msku_set:
@@ -486,11 +480,11 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
                     product_map[prod["seller_sku"]] = prod
 
             results = []
-            for box, item in box_items:
-                msku = item.get("msku")
+            for box in boxes:
+                msku = box["msku"]
                 prod = product_map.get(msku, {})
                 box_qty = box.get("quantity") or 1
-                item_qty = item.get("quantity") or 0
+                item_qty = box["units"]
                 total_qty = box_qty * item_qty
                 unit_price = prod.get("declare_value") or Decimal("0")
                 total_value = float(unit_price) * total_qty
@@ -537,15 +531,15 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
                         else ""
                     ),
                     "warehouse_code": warehouse_id,
-                    "delivery_address": box.get("destination_region_state") or "",
-                    "country": "US",
+                    "delivery_address": address.get("stateOrProvinceCode") or "",
+                    "country": address.get("countryCode") or "US",
                     "vat_number": prod.get("vat_number") or "",
                     "eori_number": prod.get("eori_number") or "",
                     "sales_url": prod.get("sales_url") or "",
                     "product_weight_kg": float(prod.get("weight_kg")) if prod.get("weight_kg") else "",
                     "product_dimensions": prod.get("dimensions_cm") or "",
-                    "asin": prod.get("asin") or "",
-                    "fnsku": prod.get("fnsku") or "",
+                    "asin": box.get("asin") or prod.get("asin") or "",
+                    "fnsku": box.get("fnsku") or prod.get("fnsku") or "",
                 })
 
             return warehouse_id, results
@@ -583,33 +577,6 @@ def _get_invoice_config(provider_id):
             return row
     finally:
         conn.close()
-
-
-def _get_shipments_by_inbound_plan(shop_id, inbound_plan_id):
-    """
-    查询入库计划下的所有货件
-
-    简介: 用于批量整理任务，获取指定入库计划中每个货件的 shipment_id 和 shipment_confirmation_id。
-
-    返回:
-        list of dict: [{ shipment_id, shipment_confirmation_id }, ...]
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                """SELECT s.shipment_id, d.shipment_confirmation_id
-                   FROM amazon_inbound_shipments s
-                   LEFT JOIN amazon_inbound_shipments_detail d
-                       ON s.shipment_id = d.shipment_id AND d.shop_id = s.shop_id
-                   WHERE s.shop_id = %s AND s.inbound_plan_id = %s
-                   ORDER BY s.shipment_id""",
-                (shop_id, inbound_plan_id)
-            )
-            return cursor.fetchall()
-    finally:
-        conn.close()
-
 
 # ============================================================
 # 辅助函数 — Excel 构建
@@ -1108,7 +1075,7 @@ def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
         xlsx_files = []
 
         for idx, shipment in enumerate(shipments):
-            shipment_id = shipment['shipment_confirmation_id'] or shipment['shipment_id']
+            shipment_id = shipment['shipment_confirmation_id']
             try:
                 _, data = _fetch_shipment_invoice_data(shop_id=shop_id, shipment_id=shipment_id)
                 if not data:

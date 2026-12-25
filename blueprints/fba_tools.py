@@ -22,6 +22,10 @@ import shutil
 from datetime import datetime, timedelta
 
 import fitz
+from services.inbound.shipping import (
+    shipments_for_plan as _get_shipments_by_plan_id,
+    label_boxes as _get_box_ids_by_shipment_id,
+)
 from services.mysql_service import get_db_connection
 
 # 创建 Blueprint
@@ -380,43 +384,6 @@ def _cleanup_old_tasks():
                         shutil.rmtree(agent_dir, ignore_errors=True)
                 cursor.execute("DELETE FROM fba_label_tasks WHERE id = %s", (task_id,))
             conn.commit()
-    finally:
-        conn.close()
-
-
-def _get_shipments_by_plan_id(shop_id, inbound_plan_id):
-    """根据入库计划ID查询所有货件"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            sql = """
-                SELECT s.shipment_id, d.shipment_confirmation_id
-                FROM amazon_inbound_shipments s
-                LEFT JOIN amazon_inbound_shipments_detail d
-                    ON s.shipment_id = d.shipment_id AND d.shop_id = s.shop_id
-                WHERE s.shop_id = %s AND s.inbound_plan_id = %s
-                ORDER BY s.shipment_id
-            """
-            cursor.execute(sql, (shop_id, inbound_plan_id))
-            return cursor.fetchall()
-    finally:
-        conn.close()
-
-
-def _get_box_ids_by_shipment_id(shop_id, shipment_id):
-    """根据货件编号查询所有箱子ID"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            sql = """
-                SELECT box_id FROM amazon_inbound_plan_boxes
-                WHERE shop_id = %s AND shipment_id = %s
-                  AND box_id IS NOT NULL AND box_id != ''
-                ORDER BY box_id
-            """
-            cursor.execute(sql, (shop_id, shipment_id))
-            rows = cursor.fetchall()
-            return [row['box_id'] for row in rows]
     finally:
         conn.close()
 

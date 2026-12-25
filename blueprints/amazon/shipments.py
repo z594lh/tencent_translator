@@ -7,6 +7,7 @@ Amazon 货件模块（多店铺支持版）
 from flask import Blueprint, request, jsonify
 from blueprints.user_auth import login_required, permission_required
 from services.shop_service import get_sp_api_client, get_shop_by_id
+from services.inbound.shipping import label_boxes as _get_box_ids_by_shipment_id
 from services.mysql_service import get_db_connection
 
 amazon_shipments_bp = Blueprint('amazon_shipments', __name__, url_prefix='/api')
@@ -44,10 +45,12 @@ def amazon_shipment_labels(shipment_id):
         label_type = request.args.get('label_type', 'UNIQUE').strip() or 'UNIQUE'
         box_id = request.args.get('box_id', '').strip() or None
 
+        box_ids = _get_box_ids_by_shipment_id(shop_id=shop_id, shipment_id=shipment_id)
         if box_id:
+            if box_id not in box_ids:
+                return jsonify({"status": "error", "message": "该箱号不属于当前有效货件"}), 400
             box_ids = [box_id]
         else:
-            box_ids = _get_box_ids_by_shipment_id(shop_id=shop_id, shipment_id=shipment_id)
             if not box_ids:
                 return jsonify({
                     "status": "error",
@@ -75,25 +78,6 @@ def amazon_shipment_labels(shipment_id):
 
 
 # ==================== 同步与数据库操作 ====================
-
-def _get_box_ids_by_shipment_id(shop_id, shipment_id):
-    """
-    根据货件编号从 amazon_inbound_plan_boxes 表查询所有 box_id
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            sql = """
-                SELECT box_id FROM amazon_inbound_plan_boxes
-                WHERE shop_id = %s AND shipment_id = %s AND box_id IS NOT NULL AND box_id != ''
-                ORDER BY box_id
-            """
-            cursor.execute(sql, (shop_id, shipment_id))
-            rows = cursor.fetchall()
-            return [row['box_id'] for row in rows]
-    finally:
-        conn.close()
-
 
 def _get_fba_warehouses(shop_id):
     """从数据库查询 FBA 仓库列表

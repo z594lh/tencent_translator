@@ -79,18 +79,17 @@ def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
     构建固定成本子树，返回 (fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info)
     """
     headway_detail = costs.sources.get("headway", {})
-    shipment_id = headway_detail.get("shipment_id")
 
     waybill_info = {}
-    if shipment_id:
+    waybill_id = headway_detail.get("waybill_id")
+    if waybill_id:
         cursor.execute("""
             SELECT w.waybill_no, p.name as provider_name,
                    w.freight_cost_cny, w.tax_cost_cny, w.misc_cost_cny, w.total_cost_cny
             FROM logistics_waybills w
             LEFT JOIN logistics_providers p ON w.provider_id = p.id
-            WHERE w.shipment_id = %s
-            ORDER BY w.created_at DESC LIMIT 1
-        """, (shipment_id,))
+            WHERE w.id = %s
+        """, (waybill_id,))
         waybill = cursor.fetchone()
         if waybill:
             waybill_info = {
@@ -123,7 +122,7 @@ def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
             f"{float(wtc):.2f}" if wtc is not None else None,
             None,
             source_table="logistics_waybills", source_field="total_cost_cny",
-            source_condition=f"WHERE shipment_id = '{shipment_id}' ORDER BY created_at DESC LIMIT 1" if shipment_id else "未找到有效货件",
+            source_condition=f"WHERE id = {waybill_id}" if waybill_id else "未找到有效运单",
             source_value=f"{float(wtc):.2f}" if wtc is not None else None,
             is_leaf=1,
         ),
@@ -140,8 +139,10 @@ def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
             "shipment_total_weight_kg", VARIABLE_LABELS.get("shipment_total_weight_kg"),
             f"{float(stw):.4f}" if stw is not None else None,
             None,
-            source_table="amazon_inbound_plan_boxes", source_field="weight_value",
-            source_condition=f"WHERE shipment_id = '{shipment_id}'",
+            source_table="logistics_waybills" if headway_detail.get("total_weight_source") == "waybill" else "amazon_inbound_boxes",
+            source_field="total_weight_kg" if headway_detail.get("total_weight_source") == "waybill" else "weight_value",
+            source_condition=(f"WHERE id = {waybill_id}" if headway_detail.get("total_weight_source") == "waybill"
+                              else f"店铺 {headway_detail.get('shop_id')}，货件 {headway_detail.get('internal_shipment_id')}，按箱数折算千克汇总"),
             source_value=f"{float(stw):.4f}" if stw is not None else None,
             is_leaf=1,
         ),
@@ -264,7 +265,7 @@ def _calculate_with_tree(cursor, seller_sku, target_profit_rate, ad_rate, refund
     if shop_id is not None:
         costs = get_unit_costs_with_api(cursor, seller_sku, exchange_rate, shop_id)
     else:
-        costs = get_unit_costs(cursor, seller_sku, exchange_rate)
+        costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
 
     fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info = _build_fixed_cost_subtree(
         cursor, costs, exchange_rate, seller_sku
@@ -337,7 +338,7 @@ def _calculate_profit_rate_with_tree(cursor, seller_sku, selling_price, ad_rate,
     if shop_id is not None:
         costs = get_unit_costs_with_api(cursor, seller_sku, exchange_rate, shop_id)
     else:
-        costs = get_unit_costs(cursor, seller_sku, exchange_rate)
+        costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
 
     fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info = _build_fixed_cost_subtree(
         cursor, costs, exchange_rate, seller_sku
@@ -442,7 +443,7 @@ def calculate_price():
                         "message": "未找到 CNY->USD 汇率，请先等待自动同步"
                     }), 400
 
-                costs = get_unit_costs(cursor, seller_sku, exchange_rate)
+                costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
                 if costs.purchase_cost_usd <= 0:
                     return jsonify({"status": "error", "message": "未找到该 SKU 的采购成本"}), 400
 
@@ -464,6 +465,8 @@ def calculate_price():
                 })
         finally:
             conn.close()
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
     except Exception as e:
         print(f"[Pricing] 计算售价异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -516,7 +519,7 @@ def calculate_profit_rate_api():
                         "message": "未找到 CNY->USD 汇率，请先等待自动同步"
                     }), 400
 
-                costs = get_unit_costs(cursor, seller_sku, exchange_rate)
+                costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
                 if costs.purchase_cost_usd <= 0:
                     return jsonify({"status": "error", "message": "未找到该 SKU 的采购成本"}), 400
 
@@ -538,6 +541,8 @@ def calculate_profit_rate_api():
                 })
         finally:
             conn.close()
+    except ValueError as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
     except Exception as e:
         print(f"[Pricing] 反推利润率异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
