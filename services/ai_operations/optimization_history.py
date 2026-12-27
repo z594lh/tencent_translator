@@ -1,26 +1,28 @@
 """每日/人工方案统一查询视图；不复制历史表，不把聊天建议冒充平台已执行。"""
+from services.ai import database
 from datetime import timezone,timedelta
 from services.listing_performance.common import DomainError,positive_id
-from . import plan_store,managed_store,executions,daily_runner
-from .protocol import native_prompt,native_task,object_value,LEGACY_MESSAGE
+from services.ai.plans import plan_store, executions
+from services.ai_operations import managed_store, daily_runner
+from services.ai.conversations.protocol import native_prompt, native_task, object_value, LEGACY_MESSAGE
 
 BJ=timezone(timedelta(hours=8))
 INDEX_QUERY="""SELECT 'daily' source,id,started_at occurred_at FROM ai_operation_daily_runs WHERE managed_id=%s
-    UNION ALL SELECT 'human' source,id,created_at occurred_at FROM ai_operation_tasks
-    WHERE managed_id=%s AND task_type='chat' AND (chat_mode='proposal' OR plan_id IS NOT NULL)"""
+    UNION ALL SELECT 'human' source,id,created_at occurred_at FROM ai_tasks
+    WHERE managed_id=%s AND task_type='chat' AND EXISTS (SELECT 1 FROM ai_executions e WHERE e.plan_id=ai_tasks.plan_id)"""
 
 
 def plan_header(cur,pid):
     """只取版本和方案摘要，不为列表加载本地完整报表快照。"""
     if not pid:return None
-    cur.execute('SELECT id,status,prompt_json,result_json,report_date,completed_at FROM ai_operation_plans WHERE id=%s',(pid,))
+    cur.execute('SELECT id,status,prompt_json,result_json,report_date,completed_at FROM ai_plans WHERE id=%s',(pid,))
     return cur.fetchone()
 
 
 def counts(cur,pid):
     """从唯一执行意图累计状态，人工多批确认不会重复计算方案或执行。"""
     if not pid:return 0,0
-    cur.execute("SELECT COUNT(*) total,COALESCE(SUM(status='confirmed'),0) confirmed FROM ai_operation_executions WHERE plan_id=%s",(pid,))
+    cur.execute("SELECT COUNT(*) total,COALESCE(SUM(status='confirmed'),0) confirmed FROM ai_executions WHERE plan_id=%s",(pid,))
     row=cur.fetchone();return row['total'],int(row['confirmed'])
 
 
@@ -31,7 +33,7 @@ def record(cur,source,row):
     if source=='daily':
         item=managed_store.serialize_run(row)
         if not plan:
-            cur.execute("SELECT * FROM ai_operation_tasks WHERE run_id=%s AND task_type='daily'",(row['id'],));task=cur.fetchone()
+            cur.execute("SELECT * FROM ai_tasks WHERE run_id=%s AND task_type='daily'",(row['id'],));task=cur.fetchone()
             current=bool(task and native_task(cur,task))
     else:
         created=row['created_at'];local=created.replace(tzinfo=timezone.utc).astimezone(BJ)
@@ -46,8 +48,11 @@ def record(cur,source,row):
     executed,confirmed=counts(cur,row.get('plan_id')) if current else (0,0)
     item['summary']={**item['summary'],'conclusion':summary.get('summary','') if current else LEGACY_MESSAGE,
                      'change_count':changes,'executed_count':executed,'confirmed_count':confirmed}
+    if source=='human':
+        item['summary'].update(conclusion='人工确认的商品操作',change_count=executed)
+        item['message']='仅展示实际操作记录'
     if source=='human' and row['status']=='completed':
-        item['status']='completed' if changes==0 or confirmed==changes else 'partial' if executed else 'awaiting_confirmation'
+        item['status']='completed' if confirmed==executed else 'partial'
     return {**item,'source':source,'history_key':source+':'+str(row['id']),'legacy':not current,'detail_available':current,
             'message':item['message'] if current else LEGACY_MESSAGE}
 
@@ -57,12 +62,12 @@ def listing(managed_id,params):
     managed=managed_store.get_target(managed_id);page=positive_id(params.get('page',1),'页码')
     if page>100000:raise DomainError('页码过大')
     union=INDEX_QUERY
-    with plan_store.transaction() as cur:
+    with database.transaction() as cur:
         cur.execute('SELECT COUNT(*) n FROM ('+union+') h',(managed['id'],managed['id']));total=cur.fetchone()['n']
         cur.execute('SELECT * FROM ('+union+') h ORDER BY occurred_at DESC,source DESC,id DESC LIMIT 20 OFFSET %s',
                     (managed['id'],managed['id'],(page-1)*20));refs=list(cur.fetchall());items=[]
         for ref in refs:
-            table='ai_operation_daily_runs' if ref['source']=='daily' else 'ai_operation_tasks'
+            table='ai_operation_daily_runs' if ref['source']=='daily' else 'ai_tasks'
             cur.execute('SELECT * FROM '+table+' WHERE id=%s AND managed_id=%s',(ref['id'],managed['id']))
             row=cur.fetchone()
             if row:items.append(record(cur,ref['source'],row))
@@ -73,7 +78,7 @@ def latest(cur,managed_id):
     """托管列表最近优化也使用统一来源，人工方案不再被最近每日记录覆盖。"""
     cur.execute('SELECT * FROM ('+INDEX_QUERY+') h ORDER BY occurred_at DESC,source DESC,id DESC LIMIT 1',(managed_id,managed_id));ref=cur.fetchone()
     if not ref:return None
-    table='ai_operation_daily_runs' if ref['source']=='daily' else 'ai_operation_tasks'
+    table='ai_operation_daily_runs' if ref['source']=='daily' else 'ai_tasks'
     cur.execute('SELECT * FROM '+table+' WHERE id=%s AND managed_id=%s',(ref['id'],managed_id));row=cur.fetchone()
     return record(cur,ref['source'],row) if row else None
 
@@ -82,19 +87,31 @@ def detail(source,record_id):
     """共用详情结构；先判版本再读取快照/执行，旧版直接返回占位且无写入入口。"""
     if source not in ('daily','human'):raise DomainError('优化记录来源无效',422)
     rid=positive_id(record_id,'优化记录')
-    table='ai_operation_daily_runs' if source=='daily' else 'ai_operation_tasks'
-    with plan_store.transaction() as cur:
+    table='ai_operation_daily_runs' if source=='daily' else 'ai_tasks'
+    with database.transaction() as cur:
         cur.execute('SELECT * FROM '+table+' WHERE id=%s',(rid,));raw=cur.fetchone()
         if not raw or source=='human' and (raw['task_type']!='chat' or raw['chat_mode']!='proposal' and not raw['plan_id']):raise DomainError('优化记录不存在',404)
+        if source=='human' and not counts(cur,raw.get('plan_id'))[0]:raise DomainError('优化记录不存在',404)
         item=record(cur,source,raw)
     managed=managed_store.get_target(raw['managed_id'])
     base={'source':source,'run':item,'managed':managed,'legacy':item['legacy'],'message':item['message'],'plan':None,'executions':[],'context':{}}
     if item['legacy'] or not item.get('plan_id'):return base
-    plan=plan_store.get(item['plan_id'])
+    plan=plan_store.get(item['plan_id'],include_events=False)
     if plan.get('legacy'):return {**base,'legacy':True,'message':LEGACY_MESSAGE}
-    from .conversation_queries import managed_identity
-    from .conversation_store import scope
+    from services.ai.conversations.conversation_queries import managed_identity
+    from services.ai.conversations.conversation_store import scope, trace
     _,identity=managed_identity(raw['managed_id'])
     if scope(plan['dataset']['content']['identity'])[1]!=scope(identity)[1]:
         raise DomainError('历史账户范围已变化，不能用当前店铺配置查看或执行原建议',409)
+    if source=='human':
+        records=executions.history(plan['id'])['list']
+        return {**base,'executions':records,'plan':{'id':plan['id'],'asin':plan['asin'],'status':'ready'}}
+    # 旧托管请求曾包含人工问答，混合代次不经业务详情下发原始消息。
+    with database.transaction() as cur:
+        cur.execute("""SELECT id FROM ai_conversations WHERE id=%s AND state='active'
+                    AND owner_user_id IS NULL AND scope_key=%s""",
+                    (plan['ai_call']['prompt']['conversation']['id'],scope(identity)[1]))
+        session=cur.fetchone()
+    if session:
+        plan['conversation_events']=trace(plan['id'],plan.get('task_id'))
     return {**base,'plan':plan,'executions':executions.history(plan['id'])['list'],'context':daily_runner.retained_context(plan)}

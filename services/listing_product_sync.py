@@ -5,7 +5,7 @@
 """
 import json
 from services.mysql_service import get_db_connection
-from services.deepseekAI import generate_declaration_info
+from services.listing_declaration import generate_declaration_info
 
 
 def _extract_model_from_attrs(attrs):

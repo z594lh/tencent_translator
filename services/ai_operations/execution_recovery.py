@@ -1,9 +1,12 @@
 """原方案广告补执行：只接受明确未发送项，不调用AI，不重放Listing或未知请求。"""
+from services.ai import database
 from datetime import datetime, timedelta, timezone
 from services import operation_identity
 from services.listing_performance.common import DomainError, positive_id
-from . import daily_runner, managed_store, plan_store, execution_store, executions, conversation_store
-from . import platform_operations as platform
+from services.ai_operations import daily_runner, managed_store
+from services.ai.plans import plan_store, execution_store, executions
+from services.ai.conversations import conversation_store
+from services.ai.plans import platform_operations as platform
 
 MAX_AGE = timedelta(hours=24)
 MAX_ATTEMPTS = 3
@@ -58,7 +61,7 @@ def validate_run(run, plan, now):
         raise DomainError('原方案超过24小时或时间异常，请等待下一次分析，不补执行过期决策', 409)
     if run['runtime_mode'] != 'conv_real' or run['status'] not in daily_runner.TERMINAL:
         raise DomainError('每日任务仍在执行或模式不符，不能并行补执行', 409)
-    with plan_store.transaction() as cur:
+    with database.transaction() as cur:
         cur.execute('SELECT id FROM ai_operation_daily_runs WHERE managed_id=%s AND id>%s LIMIT 1', (run['managed_id'], run['id']))
         if cur.fetchone(): raise DomainError('已有更新的每日任务，请查看最新方案，不补执行旧决策', 409)
 
@@ -69,7 +72,7 @@ def retry_one(run, plan, selected_id, version, actor, authorize):
     identity, action = plan['dataset']['content']['identity'], record['action']
     with executions.resource_lock(identity, action):
         authorize()
-        with plan_store.transaction(True) as cur:
+        with database.transaction(True) as cur:
             record = execution_store.serialize(execution_store.get(cur, selected_id, True))
             validate_record(cur, record, plan, run, version)
             executions.check_pending(cur, identity, action)
@@ -100,13 +103,14 @@ def retry_ads(run_id, body, actor, authorize):
         latest = managed_store.get_target(managed['id'])
         if not latest['enabled'] or latest.get('executor_user_id') != run.get('executor_user_id'):
             raise DomainError('托管已暂停或AI身份变化，不能补执行', 409)
-        managed_store.execution_identity(latest)
+        from services.ai.workspace.binding import execution_identity
+        execution_identity(latest)
     with daily_runner.lock(managed):
         active()
         run = managed_store.get_run(run['id'])
         validate_run(run, plan, daily_runner.clock())
         # 整批先校验，不接受夹带其他方案或已经成功的行动。
-        with plan_store.transaction() as cur:
+        with database.transaction() as cur:
             for eid, version in selected.items():
                 raw = execution_store.get(cur, eid)
                 if not raw: raise DomainError('执行记录不存在', 404)
@@ -135,8 +139,8 @@ def refresh_feedback(run, plan):
     revision = sum(len((r['receipt'] or {}).get('recovery_attempts') or []) for r in records)
     info = plan.get('ai_call', {}).get('prompt', {}).get('conversation')
     if info and revision:
-        with plan_store.transaction() as cur:
-            cur.execute("SELECT id FROM ai_operation_messages WHERE plan_id=%s AND round_no=%s AND event_type='execution_recovery' LIMIT 1", (plan['id'], revision))
+        with database.transaction() as cur:
+            cur.execute("SELECT id FROM ai_messages WHERE plan_id=%s AND round_no=%s AND event_type='execution_recovery' LIMIT 1", (plan['id'], revision))
             if cur.fetchone(): return
         conversation_store.append(info['id'], plan['id'], revision, 'execution_recovery',
             {'plan_id': plan['id'], 'status': status, 'message': message, 'execution_mode': 'real',

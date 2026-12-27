@@ -8,10 +8,12 @@ import json
 import pymysql
 from dotenv import load_dotenv
 
+# 连接池外的每次取连接也不能刷新进程内其他服务的凭证。
+load_dotenv(override=False)
+
 
 def get_db_connection():
     """获取 MySQL 数据库连接"""
-    load_dotenv(override=True)
     return pymysql.connect(
         host=os.getenv("DB_HOST", "localhost"),
         user=os.getenv("DB_USER", "remote_user"),

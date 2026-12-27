@@ -3,14 +3,17 @@
 开启/恢复交接遵循固定北京时间15:00：2026-10-26 14:00→27日，15:00→28日。
 暂停仅停止任务，负责人不自动退回；需要人工在分配页明确交接。
 """
+from services.ai import database
+from services.ai.providers import registry as models
+from services.ai.tasks import chat_tasks
 import json
 from datetime import timezone
 from zoneinfo import ZoneInfo
 from services.listing_performance.common import DomainError, positive_id, utc_now, identity
 from services.listing_performance import ownership_service, ownership_repository
 from services import operator_accounts
-from . import plan_store, repository
-from .metrics import dumps
+from services.ai.commerce import repository
+from services.ai.core.codec import dumps
 
 
 def target(cur, managed_id, lock=False):
@@ -30,7 +33,7 @@ def serialize_run(row):
     """解析每日账本摘要并保留任务日期与关联计划。"""
     result = {k: str(v) if v is not None and k in ('id','managed_id','plan_id','actor_id','executor_user_id') else v
               for k,v in row.items() if k not in ('summary_json','audit_context_json')}
-    from .protocol import object_value
+    from services.ai.conversations.protocol import object_value
     summary=object_value(row.get('summary_json'));audit=object_value(row.get('audit_context_json'))
     result['summary'] = summary if isinstance(summary,dict) else {}
     result['audit_context'] = audit if isinstance(audit,dict) and isinstance(audit.get('executor'),dict) and isinstance(audit.get('initiated_by'),dict) else None
@@ -39,7 +42,7 @@ def serialize_run(row):
 
 def get_target(managed_id):
     """只读获取指定ASIN托管配置。"""
-    with plan_store.transaction() as cur:return serialize_target(target(cur, positive_id(managed_id,'托管编号')))
+    with database.transaction() as cur:return serialize_target(target(cur, positive_id(managed_id,'托管编号')))
 
 
 def add(body, actor):
@@ -48,7 +51,7 @@ def add(body, actor):
     import re
     shop = positive_id(body['shop_id'],'店铺');asin = str(body['asin']).strip().upper()
     if not re.fullmatch('[A-Z0-9]{10}',asin):raise DomainError('ASIN无效')
-    with plan_store.transaction(True) as cur:
+    with database.transaction(True) as cur:
         ai = operator_accounts.read_ai(cur)
         cur.execute('''SELECT s.id FROM amazon_shops s WHERE s.id=%s AND s.status=1 AND s.region='na'
             AND s.marketplace_id=%s AND s.ads_profile_id IS NOT NULL AND EXISTS (
@@ -68,7 +71,7 @@ def set_enabled(managed_id, body, actor=None):
     """暂停保留负责人；恢复或同步AI归属同事务预约交接，不调用商品/广告修改。"""
     if not isinstance(body,dict) or set(body) != {'enabled'} or type(body['enabled']) is not bool:
         raise DomainError('托管状态必须为启用或暂停')
-    with plan_store.transaction(True) as cur:
+    with database.transaction(True) as cur:
         chosen=positive_id(managed_id,'托管编号')
         row=target(cur,chosen)
         # 与人工分配统一店铺→托管→SKU顺序，不能先锁托管再争抢店铺。
@@ -91,27 +94,6 @@ def bind_owner(cur, managed, ai, actor):
     cur.execute('UPDATE ai_operation_managed_asins SET executor_user_id=%s WHERE id=%s',(ai['id'],managed['id']))
 
 
-def execution_identity(managed):
-    """只读核对AI绑定及全部子SKU当前/预约归属；人工交接后不擅自夺回负责人。"""
-    if not managed.get('executor_user_id'):
-        raise DomainError('旧托管尚未绑定AI，请点击同步AI归属后运行',409)
-    with plan_store.transaction() as cur:
-        ai=operator_accounts.read_ai(cur,managed['executor_user_id'])
-        cur.execute('''SELECT sku FROM amazon_listings WHERE shop_id=%s AND marketplace_id=%s AND BINARY asin=BINARY %s
-            AND is_deleted=0 AND COALESCE(LOWER(parentage_level),'')<>'parent' LIMIT 201''',
-            (managed['shop_id'],managed['marketplace_id'],managed['asin']))
-        rows=cur.fetchall();now=utc_now()
-        if not 1<=len(rows)<=200:raise DomainError('托管商品子SKU缺失或超过200个，请核对配置',409)
-        for row in rows:
-            scope=ownership_repository.scope(cur,{'identity_key':identity(int(managed['shop_id']),managed['marketplace_id'],row['sku'])})
-            histories=ownership_repository.histories(cur,scope['id']) if scope else []
-            current=ownership_repository.active_at(histories,now)
-            future=[h for h in histories if h['effective_from_utc']>now]
-            selected=future[0] if len(future)==1 else current if not future else None
-            if not selected or selected['owner_user_id']!=ai['id']:
-                raise DomainError(f"SKU {row['sku']} 未归属或未预约给AI；请暂停检查人工交接，确认后同步AI归属",409)
-        return operator_accounts.snapshot(ai)
-
 
 def listing(params):
     """分页查询托管商品、当前保留观察和最近会话运行。"""
@@ -129,7 +111,7 @@ def listing(params):
             WHERE l.shop_id=m.shop_id AND BINARY l.marketplace_id=BINARY m.marketplace_id AND BINARY l.asin=BINARY m.asin
             AND (l.sku LIKE %s OR p.product_name LIKE %s)))'''
         args += ['%'+keyword+'%']*4
-    with plan_store.transaction() as cur:
+    with database.transaction() as cur:
         cur.execute('SELECT COUNT(*) n FROM ai_operation_managed_asins m JOIN amazon_shops s ON s.id=m.shop_id WHERE '+where,args)
         total=cur.fetchone()['n']
         cur.execute('''SELECT m.*,s.shop_name FROM ai_operation_managed_asins m JOIN amazon_shops s ON s.id=m.shop_id
@@ -154,12 +136,12 @@ def listing(params):
                 main_image_url=next((p['main_image_url'] for p in products if p['main_image_url']),None),skus=[p['sku'] for p in products])
             from .optimization_history import latest
             row['latest_run']=latest(cur,row['id'])
-            cur.execute('''SELECT COUNT(*) n FROM ai_operation_executions e
+            cur.execute('''SELECT COUNT(*) n FROM ai_executions e
                 WHERE e.shop_id=%s AND e.marketplace_id=%s AND BINARY e.asin=BINARY %s
-                AND EXISTS(SELECT 1 FROM ai_operation_plans p WHERE p.id=e.plan_id
+                AND EXISTS(SELECT 1 FROM ai_plans p WHERE p.id=e.plan_id
                     AND JSON_UNQUOTE(JSON_EXTRACT(CASE WHEN JSON_VALID(p.prompt_json) THEN p.prompt_json ELSE '{}' END,'$.conversation.protocol'))='native-tools-v1')
                 AND e.runtime_mode='real' AND e.status='confirmed' AND NOT EXISTS (
-                    SELECT 1 FROM ai_operation_executions n WHERE n.resource_key=e.resource_key
+                    SELECT 1 FROM ai_executions n WHERE n.resource_key=e.resource_key
                     AND n.runtime_mode='real' AND n.id>e.id AND n.status IN ('confirmed','submitted','submitting','pending','unknown','issues')) ''',(row['shop_id'],row['marketplace_id'],row['asin']))
             row['active_observation_count']=cur.fetchone()['n']
             row['ownership']=ownership_summary(cur,row,products)
@@ -167,7 +149,7 @@ def listing(params):
                 str(owner['scheduled_owner_id'] if owner['has_scheduled'] else owner['current_owner_id'])==row['executor_user_id']
                 for owner in row['ownership']))
         return {'list':items,'total':total,'page':page,'schedule':{'timezone':'Asia/Shanghai','time':'18:30','runtime_mode':'real',
-                'analysis_provider':'deepseek','execution_mode':'real'}}
+                'analysis_provider':models.resolve('daily')['provider'],'execution_mode':'real'}}
 
 
 def ownership_summary(cur, managed, products):
@@ -191,7 +173,7 @@ def ownership_summary(cur, managed, products):
 
 def enabled_targets():
     """读取参与每日任务的配置编号，超上限明确拒绝。"""
-    with plan_store.transaction() as cur:
+    with database.transaction() as cur:
         cur.execute('SELECT id FROM ai_operation_managed_asins WHERE enabled=1 ORDER BY id LIMIT 1001')
         rows=cur.fetchall()
         if len(rows)>1000:raise DomainError('本轮启用托管超过1000个，请分批运行',422)
@@ -202,7 +184,7 @@ def begin(managed, run_date, report_date, source, actor,run_mode='conv_real'):
     """只登记会话版每日运行；同ASIN同日复用已有任务，不重复收费。"""
     if run_mode!='conv_real':raise DomainError('仅支持当前会话版每日分析')
     if not managed.get('executor_user_id'):raise DomainError('旧托管尚未绑定AI，请先同步AI归属后运行',409)
-    with plan_store.transaction(True) as cur:
+    with database.transaction(True) as cur:
         target(cur,managed['id'],True)
         audit={'source':'AI','executor':operator_accounts.snapshot(operator_accounts.read_ai(cur,managed['executor_user_id'])),
                'initiated_by':operator_accounts.snapshot(operator_accounts.get_user(cur,actor))}
@@ -215,9 +197,13 @@ def begin(managed, run_date, report_date, source, actor,run_mode='conv_real'):
         return serialize_run(cur.fetchone())
 
 
-def update(run_id, status, message, plan_id=None, summary=None, done=False):
-    """保存每日任务阶段、摘要和完成时间，不覆盖已有计划关联。"""
-    with plan_store.transaction(True) as cur:
+def update(run_id, status, message, plan_id=None, summary=None, done=False, *, task=None):
+    """消费者写账本时核对当前租约。事后人工补发仍按独立审批流程更新。"""
+    with database.transaction(True) as cur:
+        if task is not None:
+            if str(task['run_id'])!=str(run_id) or task['task_type']!='daily':
+                raise DomainError('每日账本与队列任务不匹配',409)
+            chat_tasks.fence(cur,task['id'],task['owner_token'],allow_stop=done)
         cur.execute('''UPDATE ai_operation_daily_runs SET status=%s,message=%s,plan_id=COALESCE(%s,plan_id),
             summary_json=COALESCE(%s,summary_json),updated_at=UTC_TIMESTAMP(3),
             completed_at=IF(%s,UTC_TIMESTAMP(3),completed_at) WHERE id=%s''',
@@ -226,7 +212,7 @@ def update(run_id, status, message, plan_id=None, summary=None, done=False):
 
 def get_run(run_id):
     """只读取得指定每日运行，不存在则返回业务错误。"""
-    with plan_store.transaction() as cur:
+    with database.transaction() as cur:
         cur.execute('SELECT * FROM ai_operation_daily_runs WHERE id=%s',(positive_id(run_id,'优化记录'),))
         row=cur.fetchone()
         if not row:raise DomainError('优化记录不存在',404)

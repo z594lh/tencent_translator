@@ -1,6 +1,7 @@
 import os
 import base64
 from dotenv import load_dotenv
+from services.ai.prompts import prompt_settings, language
 from openai import OpenAI
 
 
@@ -47,7 +48,7 @@ def encode_image_to_base64(image_path: str) -> str:
 
 def understand_image(
     image_input: str,
-    prompt: str = "请详细描述这张图片的内容。",
+    prompt: str = None,
     model: str = "kimi-k2.5"
 ) -> str:
     """
@@ -61,9 +62,9 @@ def understand_image(
     返回:
         str: Kimi 对图片的理解/回答
     """
-    load_dotenv(override=True)
-
     try:
+        texts=prompt_settings.snapshot()['config']['prompts']
+        if prompt is None:prompt=texts['external_vision_default']
         client = get_kimi_client()
 
         # 判断输入是文件路径还是 base64 数据
@@ -81,7 +82,7 @@ def understand_image(
             messages=[
                 {
                     "role": "system",
-                    "content": "你是 Kimi，一个强大的多模态AI助手。你能够理解图片内容并提供详细的分析和描述。"
+                    "content": texts['external_vision']
                 },
                 {
                     "role": "user",
@@ -125,8 +126,7 @@ def understand_image_with_history(
     返回:
         dict: 包含回答内容和更新后的历史记录
     """
-    load_dotenv(override=True)
-
+    texts=prompt_settings.snapshot()['config']['prompts']
     if history is None:
         history = []
 
@@ -163,7 +163,7 @@ def understand_image_with_history(
         if not history:
             messages.append({
                 "role": "system",
-                "content": "你是 Kimi，一个强大的多模态AI助手。你能够理解图片内容并提供详细的分析和描述。"
+                "content": texts['external_vision']
             })
 
         messages.extend(history)
@@ -210,22 +210,10 @@ def enhance_prompt_text(prompt: str, model: str = "kimi-k2.5") -> str:
     返回:
         str: 专业优化后的提示词（失败返回原提示词）
     """
-    system_prompt = """You are an expert AI image prompt engineer specialized in creating professional prompts for image generation models (Midjourney, Stable Diffusion, DALL-E, Gemini).
-
-Your task is to transform simple descriptions into highly detailed, professional prompts.
-
-Rules:
-1. Expand simple descriptions into rich, detailed scenes with specific elements
-2. Add: lighting conditions, camera angles, atmosphere, textures, color palette
-3. Include quality modifiers: "masterpiece", "best quality", "highly detailed", "8k", "professional"
-4. Use vivid, descriptive adjectives and artistic terminology
-5. Structure: [Main Subject], [Details], [Environment], [Lighting/Atmosphere], [Style], [Quality]
-6. Output ONLY the optimized English prompt, no explanations or markdown
-7. Keep under 150 words but information-dense
-
-Example:
-Input: "一只猫在草地上"
-Output: "A fluffy orange tabby cat lounging on vibrant green grass, golden hour sunlight casting warm shadows, shallow depth of field, professional photography, highly detailed fur texture, bokeh background, masterpiece, best quality, 8k, DSLR camera, soft natural lighting, peaceful meadow atmosphere"""
+    config=prompt_settings.snapshot()['config']
+    system_prompt=config['prompts']['external_image_create']
+    with language.bind(config):
+        instruction=language.text('external.image_create',prompt=prompt)
 
     load_dotenv(override=True)
 
@@ -236,7 +224,7 @@ Output: "A fluffy orange tabby cat lounging on vibrant green grass, golden hour 
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Enhance this prompt: {prompt}"}
+                {"role": "user", "content": instruction}
             ],
         )
 
@@ -259,22 +247,10 @@ def enhance_prompt_with_image(prompt: str, image_input: str, model: str = "kimi-
     返回:
         str: 结合图片内容生成的专业提示词（失败返回原提示词）
     """
-    system_prompt = """You are an expert AI image prompt engineer. Analyze the provided image and user's modification request, then create a professional prompt for AI image generation.
-
-Your task:
-1. Analyze the image: identify subject, composition, colors, style, lighting, and key elements
-2. Understand user's modification intent from their prompt
-3. Generate a detailed, professional prompt that:
-   - Preserves important elements from the original image that user wants to keep
-   - Applies the requested modifications precisely
-   - Adds professional details: lighting, camera settings, textures, atmosphere
-   - Includes quality modifiers: "masterpiece", "best quality", "highly detailed"
-
-Rules:
-1. Output ONLY the optimized English prompt, no explanations
-2. Be specific about what to change and what to preserve
-3. Keep under 200 words but information-dense
-4. Use professional artistic terminology"""
+    config=prompt_settings.snapshot()['config']
+    system_prompt=config['prompts']['external_image_edit']
+    with language.bind(config):
+        instruction=language.text('external.image_edit',prompt=prompt)
 
     load_dotenv(override=True)
 
@@ -302,7 +278,7 @@ Rules:
                         },
                         {
                             "type": "text",
-                            "text": f"Analyze this image and create a professional prompt based on this request: {prompt}",
+                            "text": instruction,
                         },
                     ],
                 },

@@ -10,28 +10,9 @@ from flask import request
 
 
 def get_translation_prompt(target='zh'):
-    # 语言映射表
-    language_map = {
-        'zh': '中文:',
-        'en': 'English:',
-        'ja': '日本語:',
-        'ko': '한국어:'
-    }
-
-    # 获取对应的语言名称
-    language_name = language_map.get(target, '中文')
-
-    # 根据目标语言生成不同的提示语
-    if target == 'zh':
-        return f"请帮我翻译成{language_name}"
-    elif target == 'en':
-        return f"Please help me translate it into {language_name}"
-    elif target == 'ja':
-        return f"{language_name}に翻訳してください"
-    elif target == 'ko':
-        return f"{language_name}로 번역해 주세요"
-    else:
-        return "Please help me translate it into a supported language"
+    from services.ai.prompts import prompt_settings
+    code=target if target in ('zh','en','ja','ko') else 'other'
+    return prompt_settings.snapshot()['config']['prompts']['external_translate_'+code]
     
 
 def setup_proxy_from_env():
