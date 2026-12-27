@@ -6,6 +6,7 @@ from flask import Blueprint, request, jsonify
 from blueprints.user_auth import login_required, permission_required
 from services.shop_service import get_all_active_shops
 from services.mysql_service import get_db_connection
+from services.permissions_service import has_permission
 
 shops_bp = Blueprint('shops', __name__, url_prefix='/api')
 
@@ -37,7 +38,7 @@ def _validate_shop_data(data: dict, is_update: bool = False) -> dict:
     cleaned['seller_id'] = seller_id
 
     sp_refresh_token = (data.get('sp_refresh_token') or data.get('refresh_token') or '').strip()
-    if not sp_refresh_token:
+    if not sp_refresh_token and not is_update:
         errors['sp_refresh_token'] = 'SP-API Refresh Token 不能为空'
     cleaned['sp_refresh_token'] = sp_refresh_token
 
@@ -153,7 +154,7 @@ def list_all_shops():
 @permission_required('shops:page')
 def get_shop(shop_id):
     """
-    查询单个店铺详情（含 refresh_token，用于编辑）
+    只返回授权状态，编辑时未提交新凭证则保留原值。
     """
     try:
         conn = _get_conn()
@@ -161,7 +162,7 @@ def get_shop(shop_id):
             with conn.cursor() as cursor:
                 cursor.execute("""
                     SELECT id, credential_group_id, shop_name, seller_id,
-                           sp_refresh_token, ads_refresh_token, ads_profile_id,
+                           (COALESCE(ads_refresh_token, '') <> '') AS ads_authorized, ads_profile_id,
                            marketplace_id, region, status, is_default,
                            created_at, updated_at
                     FROM amazon_shops
@@ -189,6 +190,8 @@ def create_shop():
     try:
         data = request.get_json() or {}
         errors, cleaned = _validate_shop_data(data)
+        if cleaned['is_default'] and not has_permission(request.current_user['id'], 'shops:set_default'):
+            return jsonify(status='error', message='无权设置默认店铺'), 403
         if errors:
             return jsonify({"status": "error", "message": "参数校验失败", "errors": errors}), 400
 
@@ -241,8 +244,8 @@ def create_shop():
         finally:
             conn.close()
     except Exception as e:
-        print(f"[Shops] 创建店铺异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"[Shops] 创建店铺异常: {type(e).__name__}")
+        return jsonify(status='error', message='创建店铺失败，请检查店铺配置'), 500
 
 
 @shops_bp.route('/shops/<int:shop_id>', methods=['PUT'])
@@ -262,9 +265,15 @@ def update_shop(shop_id):
         try:
             with conn.cursor() as cursor:
                 # 检查店铺是否存在
-                cursor.execute("SELECT id FROM amazon_shops WHERE id = %s LIMIT 1", (shop_id,))
-                if not cursor.fetchone():
+                cursor.execute("SELECT id,is_default FROM amazon_shops WHERE id = %s FOR UPDATE", (shop_id,))
+                existing = cursor.fetchone()
+                if not existing:
                     return jsonify({"status": "error", "message": "店铺不存在"}), 404
+                if 'is_default' not in data:
+                    cleaned['is_default'] = existing['is_default']
+                if existing['is_default'] != cleaned['is_default'] and not has_permission(
+                        request.current_user['id'], 'shops:set_default'):
+                    return jsonify(status='error', message='无权更改默认店铺'), 403
 
                 # 检查 seller_id + marketplace_id 是否与其他店铺冲突
                 cursor.execute("""
@@ -280,33 +289,33 @@ def update_shop(shop_id):
 
                 cursor.execute("""
                     UPDATE amazon_shops SET
-                        credential_group_id = %s,
+                        credential_group_id = COALESCE(%s, credential_group_id),
                         shop_name = %s,
                         seller_id = %s,
-                        sp_refresh_token = %s,
-                        ads_refresh_token = %s,
-                        ads_profile_id = %s,
+                        sp_refresh_token = COALESCE(%s, sp_refresh_token),
+                        ads_refresh_token = COALESCE(%s, ads_refresh_token),
+                        ads_profile_id = COALESCE(%s, ads_profile_id),
                         marketplace_id = %s,
                         region = %s,
-                        status = %s,
+                        status = COALESCE(%s, status),
                         is_default = %s
                     WHERE id = %s
                 """, (
-                    cleaned['credential_group_id'],
+                    cleaned['credential_group_id'] if data.get('credential_group_id') else None,
                     cleaned['shop_name'],
                     cleaned['seller_id'],
-                    cleaned['sp_refresh_token'],
+                    cleaned['sp_refresh_token'] or None,
                     cleaned['ads_refresh_token'],
                     cleaned['ads_profile_id'],
                     cleaned['marketplace_id'],
                     cleaned['region'],
-                    cleaned['status'],
+                    cleaned['status'] if 'status' in data else None,
                     cleaned['is_default'],
                     shop_id,
                 ))
 
                 # 如果设为默认，取消其他店铺的默认状态
-                if cleaned['is_default']:
+                if cleaned['is_default'] and not existing['is_default']:
                     cursor.execute("""
                         UPDATE amazon_shops SET is_default = 0 WHERE id != %s
                     """, (shop_id,))
@@ -316,8 +325,8 @@ def update_shop(shop_id):
         finally:
             conn.close()
     except Exception as e:
-        print(f"[Shops] 更新店铺异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"[Shops] 更新店铺异常: {type(e).__name__}")
+        return jsonify(status='error', message='更新店铺失败，请检查店铺配置'), 500
 
 
 @shops_bp.route('/shops/<int:shop_id>', methods=['DELETE'])

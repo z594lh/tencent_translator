@@ -1,0 +1,215 @@
+"""权限分配只改有差异的绑定。角色与个人例外在同一事务校验及保存。"""
+from contextlib import contextmanager
+
+from .authority import Authority, effective
+from services.mysql_service import get_db_connection
+from services.listing_performance.common import DomainError
+
+
+@contextmanager
+def transaction():
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cur:
+            yield cur
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def validate_ids(values):
+    if not isinstance(values, list) or any(type(i) is not int or not 0 < i <= 2147483647 for i in values):
+        raise DomainError('请提供有效的编号列表')
+    if len(set(values)) != len(values):
+        raise DomainError('编号不能重复')
+    return set(values)
+
+
+def roles():
+    """角色成员数与授权批量读取，停用角色保留原有授权。"""
+    with transaction() as cur:
+        return _list_roles(cur)
+
+
+def _list_roles(cur):
+    cur.execute("""SELECT r.id,r.name,r.code,r.description,r.status,r.authority_level,r.created_at,
+                 (SELECT COUNT(*) FROM user_roles u WHERE u.role_id=r.id) member_count
+                 FROM roles r ORDER BY r.authority_level,r.id""")
+    rows = {r['id']: dict(r, permission_ids=[]) for r in cur.fetchall()}
+    cur.execute('SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id')
+    for item in cur.fetchall():
+        if item['role_id'] in rows:
+            rows[item['role_id']]['permission_ids'].append(item['permission_id'])
+    return [dict(r, permission_count=len(r['permission_ids'])) for r in rows.values()]
+
+
+def _snapshot(cur, user_id, lock=False):
+    cur.execute('SELECT account_type FROM users WHERE id=%s' + (' FOR UPDATE' if lock else ''), (user_id,))
+    user = cur.fetchone()
+    if not user:
+        raise DomainError('人员不存在', 404)
+    if user['account_type'] != 'human':
+        raise DomainError('系统执行账号不能分配登录角色或个人权限', 409)
+    cur.execute('SELECT role_id FROM user_roles WHERE user_id=%s ORDER BY role_id', (user_id,))
+    role_ids = [r['role_id'] for r in cur.fetchall()]
+    cur.execute('SELECT permission_id,is_grant FROM user_permissions WHERE user_id=%s ORDER BY permission_id', (user_id,))
+    personal = cur.fetchall()
+    return {'role_ids': role_ids,
+            'grant_ids': [r['permission_id'] for r in personal if r['is_grant']],
+            'deny_ids': [r['permission_id'] for r in personal if not r['is_grant']]}
+
+
+def user_access(user_id):
+    with transaction() as cur:
+        return _snapshot(cur, user_id)
+
+
+def _check_targets(cur, table, ids):
+    if ids:
+        cur.execute('SELECT id FROM ' + table + ' WHERE id IN %s ORDER BY id FOR UPDATE', (tuple(sorted(ids)),))
+        if len(cur.fetchall()) != len(ids):
+            raise DomainError('角色或权限已删除，请刷新后再试', 409)
+
+
+def _replace_links(cur, table, owner, key, owner_id, before, after):
+    # 表和字段名仅由本模块传入固定值。
+    removed = before - after
+    if removed:
+        cur.execute(f'DELETE FROM {table} WHERE {owner}=%s AND {key} IN %s', (owner_id, tuple(removed)))
+    if after - before:
+        cur.executemany(f'INSERT INTO {table} ({owner},{key}) VALUES (%s,%s)',
+                        [(owner_id, item) for item in sorted(after - before)])
+
+
+SECTION_CODES = {
+    'users': 'system:user_manage', 'roles': 'system:role_manage',
+    'permissions': 'system:permission_manage', 'menus': 'system:menu_manage',
+}
+
+
+def visible_menus(menus, codes, is_admin):
+    """多入口页面使用实际可用的权限码。保留自定义菜单绑定，缺失权限定义时不放行。"""
+    visible = []
+    for item in menus:
+        code = item['permission_code']
+        if item['permission_id'] is not None and not code:
+            continue
+        if code and code not in codes:
+            if item['path'] == '/system/permissions' and code == SECTION_CODES['users']:
+                code = next((c for c in SECTION_CODES.values() if c in codes), None)
+                if not code and not is_admin():
+                    continue
+            elif item['path'] == '/performance' and code == 'performance:view_self' and 'performance:view_all' in codes:
+                code = 'performance:view_all'
+            else:
+                continue
+        visible.append(dict(item, permission_code=code))
+    parents = {m['id'] for m in visible if not m['parent_id']}
+    used = {m['parent_id'] for m in visible if m['parent_id'] in parents}
+    return [m for m in visible if m['parent_id'] in parents or
+            (not m['parent_id'] and (m['id'] in used or m['path']))]
+
+
+def workspace(actor):
+    with transaction() as cur:
+        scope = Authority(cur, actor)
+        sections = [key for key, code in SECTION_CODES.items() if scope.admin or code in scope.codes]
+        if not sections:
+            raise DomainError('没有权限管理权限', 403)
+        info = dict(sections=sections, actor_id=actor, admin=scope.admin, level=scope.level,
+                    assignable_roles=sorted(scope.assignable_roles(cur)),
+                    allowed=sorted(scope.allowed), protected_roles=sorted(scope.protected_roles(cur)))
+        # 分配所需的只读目录与授权范围来自同一快照，无需开放全局定义编辑权。
+        if 'users' in sections or 'roles' in sections:
+            cur.execute('SELECT id,code,name,module,type,description FROM permissions ORDER BY module,type,id')
+            info.update(catalog=cur.fetchall(), roles=_list_roles(cur))
+        return info
+
+
+def change_status(actor, user_id, status):
+    with transaction() as cur:
+        scope = Authority(cur, actor, write=True)
+        scope.require('system:user_manage')
+        cur.execute('SELECT account_type FROM users WHERE id=%s FOR UPDATE', (user_id,))
+        row = cur.fetchone()
+        if not row:
+            raise DomainError('人员不存在', 404)
+        if row['account_type'] != 'human':
+            scope.require()
+        cur.execute('SELECT role_id FROM user_roles WHERE user_id=%s', (user_id,))
+        scope.check_member(user_id, [r['role_id'] for r in cur.fetchall()])
+        if status:
+            scope.check_scope({p['id'] for p in effective(cur, user_id)})
+        if status:
+            cur.execute('UPDATE users SET status=1 WHERE id=%s', (user_id,))
+        else:
+            # 停用即注销，重新启用时不能恢复之前签发的会话。
+            cur.execute('UPDATE users SET status=0,login_token=NULL,token_expire=NULL WHERE id=%s', (user_id,))
+
+
+def save_role(actor, role_id, permission_ids, expected=None):
+    selected = validate_ids(permission_ids)
+    with transaction() as cur:
+        scope = Authority(cur, actor, write=True)
+        scope.require('system:role_manage')
+        if role_id in scope.protected_roles(cur):
+            raise DomainError('只能修改下级角色，且成员中不能包含同级或上级人员', 403)
+        if role_id not in scope.roles:
+            raise DomainError('角色不存在', 404)
+        cur.execute('SELECT permission_id FROM role_permissions WHERE role_id=%s', (role_id,))
+        current = {r['permission_id'] for r in cur.fetchall()}
+        if expected is not None and validate_ids(expected) != current:
+            raise DomainError('角色权限已被其他人修改，请刷新后核对', 409)
+        scope.check_scope(selected ^ current)
+        _check_targets(cur, 'permissions', selected)
+        _replace_links(cur, 'role_permissions', 'role_id', 'permission_id', role_id, current, selected)
+
+
+def save_user(actor, user_id, changes, expected=None, role_snapshot=None):
+    """兼容旧版只传显式允许或角色列表，未传部分不清空。"""
+    keys = {'role_ids', 'grant_ids', 'deny_ids'}
+    if not isinstance(changes, dict) or not changes or not changes.keys() <= keys:
+        raise DomainError('授权内容无效')
+    requested = {k: validate_ids(v) for k, v in changes.items()}
+    with transaction() as cur:
+        scope = Authority(cur, actor, write=True)
+        scope.require('system:user_manage')
+        state = _snapshot(cur, user_id, lock=True)
+        if expected is not None and expected != state:
+            raise DomainError('人员授权已发生变化，请刷新后核对再保存', 409)
+        before = {k: set(v) for k, v in state.items()}
+        after = {**before, **requested}
+        if after['grant_ids'] & after['deny_ids']:
+            raise DomainError('同一权限不能同时允许和拒绝，请刷新后核对', 409)
+        scope.check_member(user_id, before['role_ids'] | after['role_ids'])
+        if role_snapshot is not None:
+            involved = before['role_ids'] | after['role_ids']
+            current = [{k: role[k] for k in ('id', 'authority_level', 'status', 'permission_ids')}
+                       for role in _list_roles(cur) if role['id'] in involved]
+            if current != role_snapshot:
+                raise DomainError('关联角色的权限或等级已变化，请刷新后重新确认', 409)
+        added = after['role_ids'] - before['role_ids']
+        if any(not scope.roles.get(r, {}).get('status') for r in added):
+            raise DomainError('不能分配停用或已删除的角色', 409)
+        changed_roles = before['role_ids'] ^ after['role_ids']
+        if changed_roles and not scope.admin:
+            cur.execute('SELECT DISTINCT permission_id FROM role_permissions WHERE role_id IN %s', (tuple(changed_roles),))
+            scope.check_scope({r['permission_id'] for r in cur.fetchall()})
+        if 'role_ids' in requested:
+            _check_targets(cur, 'roles', after['role_ids'])
+            _replace_links(cur, 'user_roles', 'user_id', 'role_id', user_id,
+                           before['role_ids'], after['role_ids'])
+        changed = (before['grant_ids'] ^ after['grant_ids']) | (before['deny_ids'] ^ after['deny_ids'])
+        scope.check_scope(changed)
+        if changed:
+            _check_targets(cur, 'permissions', changed)
+            cur.execute('DELETE FROM user_permissions WHERE user_id=%s AND permission_id IN %s',
+                        (user_id, tuple(changed)))
+            rows = [(user_id, pid, int(pid in after['grant_ids'])) for pid in sorted(changed)
+                    if pid in after['grant_ids'] or pid in after['deny_ids']]
+            if rows:
+                cur.executemany('INSERT INTO user_permissions (user_id,permission_id,is_grant) VALUES (%s,%s,%s)', rows)
+        return {k: sorted(v) for k, v in after.items()}

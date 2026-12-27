@@ -1,18 +1,15 @@
 """
 RBAC 权限管理模块 - 角色、权限、用户角色分配
-仅管理员可访问
+角色分级授权，权限定义和菜单写入仅限管理员
 """
 from flask import Blueprint, request, jsonify
 from services.mysql_service import get_db_connection
 from services.permissions_service import (
     get_all_permissions,
     get_role_permissions,
-    set_role_permissions,
-    set_user_roles,
     get_user_permissions,
     get_user_permission_codes,
     get_user_direct_permissions,
-    set_user_permissions,
     create_permission,
     update_permission,
     delete_permission,
@@ -23,6 +20,7 @@ from services.permissions_service import (
 )
 from blueprints.user_auth import login_required
 from services import operator_accounts
+from services.permissions import assignments, roles
 from services.listing_performance.common import DomainError
 
 permissions_bp = Blueprint('permissions', __name__, url_prefix='/api')
@@ -56,7 +54,7 @@ def require_permission(code):
         @wraps(f)
         def decorated_function(*args, **kwargs):
             user = request.current_user
-            if has_permission(user['id'], code):
+            if code and has_permission(user['id'], code):
                 return f(*args, **kwargs)
             if _check_admin_role(user['id']):
                 return f(*args, **kwargs)
@@ -65,7 +63,42 @@ def require_permission(code):
     return decorator
 
 
+# 只有 admin 可变动全局定义，避免改权限码、角色等级或解除菜单绑定越权。
+admin_required = require_permission(None)
+
+
 # ========== 权限定义管理 ==========
+
+@permissions_bp.route('/permissions/workspace', methods=['GET'])
+@login_required
+def workspace():
+    """只返回可用管理入口，各资源接口仍各自鉴权。"""
+    try:
+        info = assignments.workspace(request.current_user['id'])
+        return jsonify(status='success', data=info)
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
+
+
+@permissions_bp.route('/users/<int:user_id>/access', methods=['GET', 'PUT'])
+@login_required
+@require_permission('system:user_manage')
+def user_access(user_id):
+    """一次读取和提交角色、直接允许、直接拒绝。旧页面只能更新它管理的部分。"""
+    try:
+        if request.method == 'GET':
+            return jsonify(status='success', data=assignments.user_access(user_id))
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get('expected'), dict):
+            raise DomainError('请先加载当前人员授权')
+        state = assignments.save_user(request.current_user['id'], user_id, data.get('changes'), data['expected'],
+                                      data.get('role_snapshot'))
+        return jsonify(status='success', data=state)
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
+    except Exception:
+        return jsonify(status='error', message='处理人员授权失败，请刷新核对'), 503
+
 
 @permissions_bp.route('/permissions', methods=['GET'])
 @login_required
@@ -98,7 +131,7 @@ def list_permissions():
 
 @permissions_bp.route('/permissions', methods=['POST'])
 @login_required
-@require_permission('system:permission_manage')
+@admin_required
 def create_permission_endpoint():
     """创建权限定义"""
     try:
@@ -132,7 +165,7 @@ def create_permission_endpoint():
 
 @permissions_bp.route('/permissions/<int:perm_id>', methods=['PUT'])
 @login_required
-@require_permission('system:permission_manage')
+@admin_required
 def update_permission_endpoint(perm_id):
     """修改权限定义"""
     try:
@@ -151,14 +184,14 @@ def update_permission_endpoint(perm_id):
 
 @permissions_bp.route('/permissions/<int:perm_id>', methods=['DELETE'])
 @login_required
-@require_permission('system:permission_manage')
+@admin_required
 def delete_permission_endpoint(perm_id):
-    """删除权限定义（同时清理角色关联和菜单关联）"""
+    """已绑定菜单的权限必须先调整菜单，避免删除后意外开放。"""
     try:
         delete_permission(perm_id)
         return jsonify({"status": "success", "message": "删除成功"})
     except ValueError as e:
-        return jsonify({"status": "error", "message": str(e)}), 404
+        return jsonify({"status": "error", "message": str(e)}), 404 if str(e) == '权限不存在' else 409
     except Exception as e:
         print(f"[Permissions] 删除权限异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -172,146 +205,28 @@ def delete_permission_endpoint(perm_id):
 def list_roles():
     """获取角色列表"""
     try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, name, code, description, status, created_at
-                    FROM roles ORDER BY id
-                """)
-                roles = cursor.fetchall()
-
-                # 获取每个角色的权限数量
-                for r in roles:
-                    cursor.execute(
-                        "SELECT COUNT(*) as cnt FROM role_permissions WHERE role_id = %s",
-                        (r['id'],)
-                    )
-                    r['permission_count'] = cursor.fetchone()['cnt']
-
-                return jsonify({"status": "success", "data": roles})
-        finally:
-            conn.close()
+        return jsonify(status='success', data=assignments.roles())
     except Exception as e:
         print(f"[Permissions] 获取角色列表异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
 @permissions_bp.route('/roles', methods=['POST'])
+@permissions_bp.route('/roles/<int:role_id>', methods=['PUT', 'DELETE'])
 @login_required
-@require_permission('system:role_manage')
-def create_role():
-    """创建角色"""
+@admin_required
+def manage_role(role_id=None):
+    actor = request.current_user['id']
     try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"status": "error", "message": "请求数据不能为空"}), 400
-
-        name = data.get('name', '').strip()
-        code = data.get('code', '').strip()
-        description = data.get('description', '').strip()
-
-        if not name or not code:
-            return jsonify({"status": "error", "message": "角色名称和标识不能为空"}), 400
-        if len(code) > 50:
-            return jsonify({"status": "error", "message": "角色标识不能超过50个字符"}), 400
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id FROM roles WHERE code = %s", (code,))
-                if cursor.fetchone():
-                    return jsonify({"status": "error", "message": "角色标识已存在"}), 409
-
-                cursor.execute("""
-                    INSERT INTO roles (name, code, description, status)
-                    VALUES (%s, %s, %s, 1)
-                """, (name, code, description))
-                conn.commit()
-                role_id = cursor.lastrowid
-
-                return jsonify({
-                    "status": "success",
-                    "message": "创建成功",
-                    "data": {"id": role_id, "name": name, "code": code}
-                }), 201
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Permissions] 创建角色异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@permissions_bp.route('/roles/<int:role_id>', methods=['PUT'])
-@login_required
-@require_permission('system:role_manage')
-def update_role(role_id):
-    """修改角色信息"""
-    try:
-        data = request.get_json()
-        if not data:
-            return jsonify({"status": "error", "message": "请求数据不能为空"}), 400
-
-        updates = {}
-        for field in ['name', 'code', 'description', 'status']:
-            if field in data:
-                val = data[field]
-                if isinstance(val, str):
-                    val = val.strip()
-                updates[field] = val
-
-        if not updates:
-            return jsonify({"status": "error", "message": "没有可更新的字段"}), 400
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                if 'code' in updates:
-                    cursor.execute(
-                        "SELECT id FROM roles WHERE code = %s AND id != %s",
-                        (updates['code'], role_id)
-                    )
-                    if cursor.fetchone():
-                        return jsonify({"status": "error", "message": "角色标识已存在"}), 409
-
-                fields = list(updates.keys())
-                sql = "UPDATE roles SET " + ", ".join([f"{f} = %s" for f in fields]) + " WHERE id = %s"
-                params = [updates[f] for f in fields] + [role_id]
-                cursor.execute(sql, tuple(params))
-                conn.commit()
-
-                return jsonify({"status": "success", "message": "修改成功", "data": updates})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Permissions] 修改角色异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@permissions_bp.route('/roles/<int:role_id>', methods=['DELETE'])
-@login_required
-@require_permission('system:role_manage')
-def delete_role(role_id):
-    """删除角色（同时清理关联数据）"""
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id FROM roles WHERE id = %s", (role_id,))
-                if not cursor.fetchone():
-                    return jsonify({"status": "error", "message": "角色不存在"}), 404
-
-                cursor.execute("DELETE FROM role_permissions WHERE role_id = %s", (role_id,))
-                cursor.execute("DELETE FROM user_roles WHERE role_id = %s", (role_id,))
-                cursor.execute("DELETE FROM roles WHERE id = %s", (role_id,))
-                conn.commit()
-
-                return jsonify({"status": "success", "message": "删除成功"})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Permissions] 删除角色异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        if request.method == 'DELETE':
+            roles.remove(actor, role_id)
+            return jsonify(status='success', message='删除成功')
+        data = roles.save(actor, request.get_json(silent=True), role_id)
+        return jsonify(status='success', data=data), 201 if role_id is None else 200
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
+    except Exception:
+        return jsonify(status='error', message='角色维护失败，请刷新核对'), 503
 
 
 @permissions_bp.route('/roles/<int:role_id>/permissions', methods=['GET'])
@@ -334,14 +249,16 @@ def update_role_perm_list(role_id):
     """批量设置角色权限"""
     try:
         data = request.get_json()
-        permission_ids = data.get('permission_ids', []) if data else []
+        permission_ids = data.get('permission_ids') if isinstance(data, dict) else None
         if not isinstance(permission_ids, list):
             return jsonify({"status": "error", "message": "permission_ids 必须是数组"}), 400
         if permission_ids and not all(isinstance(i, int) for i in permission_ids):
             return jsonify({"status": "error", "message": "permission_ids 必须是整数数组"}), 400
 
-        set_role_permissions(role_id, permission_ids)
+        assignments.save_role(request.current_user['id'], role_id, permission_ids, data.get('expected'))
         return jsonify({"status": "success", "message": "权限设置成功"})
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
     except Exception as e:
         print(f"[Permissions] 设置角色权限异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -385,12 +302,14 @@ def update_user_roles(user_id):
     """设置用户角色（全量覆盖）"""
     try:
         data = request.get_json()
-        role_ids = data.get('role_ids', []) if data else []
+        role_ids = data.get('role_ids') if isinstance(data, dict) else None
         if not isinstance(role_ids, list):
             return jsonify({"status": "error", "message": "role_ids 必须是数组"}), 400
 
-        set_user_roles(user_id, role_ids)
+        assignments.save_user(request.current_user['id'], user_id, {'role_ids': role_ids})
         return jsonify({"status": "success", "message": "用户角色设置成功"})
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
     except Exception as e:
         print(f"[Permissions] 设置用户角色异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -435,14 +354,16 @@ def update_user_perm_list(user_id):
     """设置用户直接权限（全量覆盖）"""
     try:
         data = request.get_json()
-        permission_ids = data.get('permission_ids', []) if data else []
+        permission_ids = data.get('permission_ids') if isinstance(data, dict) else None
         if not isinstance(permission_ids, list):
             return jsonify({"status": "error", "message": "permission_ids 必须是数组"}), 400
         if permission_ids and not all(isinstance(i, int) for i in permission_ids):
             return jsonify({"status": "error", "message": "permission_ids 必须是整数数组"}), 400
 
-        set_user_permissions(user_id, permission_ids)
+        assignments.save_user(request.current_user['id'], user_id, {'grant_ids': permission_ids})
         return jsonify({"status": "success", "message": "用户权限设置成功"})
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
     except Exception as e:
         print(f"[Permissions] 设置用户权限异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -471,20 +392,7 @@ def get_menus():
                 """)
                 all_menus = cursor.fetchall()
 
-                # 过滤有权限的菜单项
-                filtered = []
-                for m in all_menus:
-                    if m['parent_id'] == 0:
-                        filtered.append(m)
-                    elif not m['permission_code']:
-                        filtered.append(m)
-                    elif m['permission_code'] in user_codes:
-                        filtered.append(m)
-
-                # 清理空分组
-                parent_ids = {m['parent_id'] for m in filtered if m['parent_id'] > 0}
-                result = [m for m in filtered if m['parent_id'] == 0 or m['parent_id'] in parent_ids]
-                result = [m for m in result if m['parent_id'] > 0 or m['id'] in parent_ids or m['permission_code'] in user_codes]
+                result = assignments.visible_menus(all_menus, set(user_codes), lambda: _check_admin_role(user['id']))
 
                 return jsonify({"status": "success", "data": result})
         finally:
@@ -511,7 +419,7 @@ def list_menus_admin():
 
 @permissions_bp.route('/menus', methods=['POST'])
 @login_required
-@require_permission('system:menu_manage')
+@admin_required
 def create_menu_endpoint():
     """创建菜单"""
     try:
@@ -537,6 +445,8 @@ def create_menu_endpoint():
             "message": "创建成功",
             "data": {"id": menu_id}
         }), 201
+    except ValueError as e:
+        return jsonify(status='error', message=str(e)), 400
     except Exception as e:
         print(f"[Permissions] 创建菜单异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -544,7 +454,7 @@ def create_menu_endpoint():
 
 @permissions_bp.route('/menus/<int:menu_id>', methods=['PUT'])
 @login_required
-@require_permission('system:menu_manage')
+@admin_required
 def update_menu_endpoint(menu_id):
     """修改菜单"""
     try:
@@ -554,6 +464,8 @@ def update_menu_endpoint(menu_id):
 
         update_menu(menu_id, **data)
         return jsonify({"status": "success", "message": "修改成功"})
+    except ValueError as e:
+        return jsonify(status='error', message=str(e)), 400
     except Exception as e:
         print(f"[Permissions] 修改菜单异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500
@@ -561,7 +473,7 @@ def update_menu_endpoint(menu_id):
 
 @permissions_bp.route('/menus/<int:menu_id>', methods=['DELETE'])
 @login_required
-@require_permission('system:menu_manage')
+@admin_required
 def delete_menu_endpoint(menu_id):
     """删除菜单（级联删除所有子菜单）"""
     try:
@@ -583,14 +495,10 @@ def update_user_status(user_id):
         if status not in [0, 1]:
             return jsonify({"status": "error", "message": "status 只能是 0 或 1"}), 400
 
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("UPDATE users SET status = %s WHERE id = %s", (status, user_id))
-                conn.commit()
-                return jsonify({"status": "success", "message": "状态修改成功"})
-        finally:
-            conn.close()
+        assignments.change_status(request.current_user['id'], user_id, status)
+        return jsonify({"status": "success", "message": "状态修改成功"})
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
     except Exception as e:
         print(f"[Permissions] 修改用户状态异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500

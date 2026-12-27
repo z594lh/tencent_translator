@@ -16,8 +16,9 @@ from urllib.parse import urlencode
 from datetime import datetime, timedelta
 
 import requests
-from flask import Blueprint, request, jsonify, current_app
-from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+from flask import Blueprint, request, jsonify
+from html import escape
+from services.permissions import ads_authorization
 
 from blueprints.user_auth import login_required, permission_required
 from services.mysql_service import get_db_connection
@@ -42,7 +43,6 @@ ADS_CONSENT_URLS = {
     "fe": "https://apac.account.amazon.com/ap/oa",
 }
 _STATE_MAX_AGE = 1800
-_STATE_SALT = "amazon-ads-oauth-state"
 
 # API 列名 → DB 列名映射（基于 Amazon Ads API v3 实际返回的列名）
 _COLUMN_MAP = [
@@ -141,12 +141,8 @@ _SYNC_REPORT_TYPES = {
 
 # ==================== 工具 ====================
 
-def _serializer():
-    secret = current_app.secret_key or "amazon-ads-oauth-fallback-secret"
-    return URLSafeTimedSerializer(secret, salt=_STATE_SALT)
-
-
 def _html(success, message):
+    message = escape(message)
     color = "#16a34a" if success else "#dc2626"
     title = "授权成功" if success else "授权失败"
     body = f"""<!DOCTYPE html>
@@ -184,7 +180,8 @@ def _build_proxies(proxy_url=None):
     return proxies if proxies else None
 
 
-def _try_autofill_profile(shop_id):
+def _try_autofill_profile(entry, token):
+    shop_id = entry['shop_id']
     try:
         from services.shop_service import get_ads_api_client as _get_ac
         client = _get_ac(shop_id)
@@ -194,13 +191,14 @@ def _try_autofill_profile(shop_id):
         matches = [p for p in profiles if isinstance(p, dict) and (p.get("accountInfo") or {}).get("marketplaceStringId") == mp]
         if len(matches) == 1:
             pid = matches[0].get("profileId")
-            _update_shop_field(shop_id, "ads_profile_id", str(pid))
+            if not ads_authorization.save_token(entry, token, profile_id=str(pid)):
+                return "授权状态已变化，未自动设置广告账户。"
             return f"已自动匹配并保存 profileId={pid}。"
         if profiles:
             return f"获取到 {len(profiles)} 个广告账户，未能按当前 marketplace 唯一匹配，请手动选择。"
         return "未获取到广告账户(profile)。"
-    except Exception as e:
-        return f"refresh_token 已保存，但自动获取 profile 失败：{e}"
+    except Exception:
+        return "授权已保存，自动获取广告账户失败，请手动选择。"
 
 
 # ==================== OAuth 路由 ====================
@@ -220,7 +218,7 @@ def ads_authorize_url():
     if not creds["client_id"]: return jsonify({"status": "error", "message": "凭证组未配置 ads_client_id"}), 400
     region = (shop.get("region") or "na").lower()
     consent_base = ADS_CONSENT_URLS.get(region, ADS_CONSENT_URLS["na"])
-    state = _serializer().dumps({"shop_id": shop_id})
+    state = ads_authorization.issue(request.current_user['id'], shop, _STATE_MAX_AGE)
     url = f"{consent_base}?{urlencode({'client_id':creds['client_id'],'scope':ADS_SCOPE,'response_type':'code','redirect_uri':ADS_REDIRECT_URI,'state':state})}"
     return jsonify({"status": "success", "data": {"authorize_url": url, "redirect_uri": ADS_REDIRECT_URI, "expires_in": _STATE_MAX_AGE, "tip": "请将此链接复制到已登录 Amazon 账号的紫鸟浏览器中打开"}})
 
@@ -231,21 +229,20 @@ def ads_callback():
     if error: return _html(False, f"授权被拒绝: {error} {request.args.get('error_description','')}")
     code, state = request.args.get('code'), request.args.get('state')
     if not code or not state: return _html(False, "缺少 code 或 state 参数。")
-    try: data = _serializer().loads(state, max_age=_STATE_MAX_AGE)
-    except SignatureExpired: return _html(False, "授权链接已过期，请重新发起。")
-    except BadSignature: return _html(False, "state 校验失败（非法请求）。")
-    shop = get_shop_by_id(data.get("shop_id"))
-    if not shop: return _html(False, "店铺不存在。")
+    result = ads_authorization.consume(state)
+    if not result: return _html(False, "授权链接无效、已使用或权限已变化，请重新发起。")
+    data, shop = result
     creds = get_ads_app_credentials(shop["credential_group_id"])
     if not creds["client_id"] or not creds["client_secret"]: return _html(False, "凭证组未配置广告应用凭证。")
     try:
         resp = requests.post(LWA_TOKEN_URL, data={"grant_type":"authorization_code","code":code,"redirect_uri":ADS_REDIRECT_URI,"client_id":creds["client_id"],"client_secret":creds["client_secret"]}, proxies=creds["proxies"], timeout=30)
         resp.raise_for_status()
         rt = resp.json().get("refresh_token")
-    except Exception as e: return _html(False, f"换取 refresh_token 失败: {e}")
+    except Exception: return _html(False, "换取广告授权失败，请重新发起。")
     if not rt: return _html(False, "未返回 refresh_token。")
-    _update_shop_field(data["shop_id"], "ads_refresh_token", rt)
-    return _html(True, f"店铺「{shop.get('shop_name')}」广告 API 授权成功。" + _try_autofill_profile(data["shop_id"]))
+    if not ads_authorization.save_token(data, rt):
+        return _html(False, "人员权限或店铺信息已变化，未保存授权，请重新发起。")
+    return _html(True, f"店铺「{shop.get('shop_name')}」广告 API 授权成功。" + _try_autofill_profile(data, rt))
 
 
 @advertising_bp.route('/amazon/ads/profiles', methods=['GET'])
@@ -261,7 +258,8 @@ def ads_list_profiles():
         profiles = _get_ac(shop_id).list_profiles() or []
         return jsonify({"status":"success","data":profiles})
     except ValueError as e: return jsonify({"status":"error","message":str(e)}), 400
-    except Exception as e: return jsonify({"status":"error","message":f"获取 profiles 失败: {e}"}), 500
+    except Exception:
+        return jsonify(status='error', message='获取广告账户失败，请检查店铺授权'), 500
 
 
 @advertising_bp.route('/amazon/ads/profile', methods=['POST'])
@@ -803,6 +801,7 @@ def trigger_sync_all():
 
 @advertising_bp.route('/amazon/ads/reports/status', methods=['GET'])
 @login_required
+@permission_required('shops:edit')
 def ads_sync_status():
     shop_id = request.args.get('shop_id','').strip()
     date_str = request.args.get('date','').strip()

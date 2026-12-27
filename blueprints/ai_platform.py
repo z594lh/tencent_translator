@@ -15,6 +15,21 @@ tool_admin = protected('ai_tools:manage')
 prompt_admin = protected('ai_prompts:manage')
 
 
+def platform_access(read, action=None):
+    """入口和子页读取缺一不可，写入与批量导出还需独立授权。"""
+    def check():
+        codes = access.authorize(request.current_user['id'], 'ai_platform:view')
+        for code in (read, action):
+            if code and code not in codes:
+                raise DomainError('缺少权限：' + code, 403)
+        request.platform_codes = codes
+    return protected(check)
+
+
+model_reader = platform_access('ai_models:view')
+usage_reader = platform_access('ai_usage:view')
+
+
 def product_permission():
     permission='ai_tools:manage' if request.args.get('purpose')=='tools' else 'ai_chat:use'
     access.authorize(request.current_user['id'],permission)
@@ -120,51 +135,48 @@ def workspace_resolve():
 
 
 @ai_platform_bp.get('/models')
-@tool_admin
+@model_reader
 def model_settings():
-    codes=access.authorize(request.current_user['id'],'ai_tools:manage')
-    return {**registry.management(),'editable':'ai_prompts:manage' in codes}
+    return {**registry.management(), 'editable': 'ai_models:edit' in request.platform_codes}
 
 
 @ai_platform_bp.put('/models')
-@tool_admin
+@platform_access('ai_models:view', 'ai_models:edit')
 def publish_models():
     actor=request.current_user['id']
-    access.authorize(actor,'ai_prompts:manage')
     policy.publish(request.get_json(silent=True),actor,registry.ADAPTERS,registry.SCENES)
     return {**registry.management(),'editable':True}
 
 
 @ai_platform_bp.get('/usage')
-@tool_admin
+@usage_reader
 def model_usage():
     return monitor.usage(request.args.get('days','7'))
 
 
 @ai_platform_bp.get('/usage/report')
-@tool_admin
+@usage_reader
 def billing_report():
     result=reports.report(request.args)
-    codes=access.authorize(request.current_user['id'],'ai_tools:manage')
-    return {**result,'editable':'ai_prompts:manage' in codes}
+    return {**result, 'editable': 'ai_usage:edit' in request.platform_codes,
+            'exportable': 'ai_usage:export' in request.platform_codes}
 
 
 @ai_platform_bp.get('/usage/requests')
-@tool_admin
+@usage_reader
 def billing_requests():
     return reports.page(request.args)
 
 
 @ai_platform_bp.post('/usage/estimates')
-@tool_admin
+@platform_access('ai_usage:view', 'ai_usage:edit')
 def billing_estimates():
     actor=request.current_user['id']
-    access.authorize(actor,'ai_prompts:manage')
     return reports.supplemental(request.get_json(silent=True),actor)
 
 
 @ai_platform_bp.get('/usage/export')
-@tool_admin
+@platform_access('ai_usage:view', 'ai_usage:export')
 def billing_export():
     from services.ai.billing.export import workbook
     return Response(workbook(request.args),
@@ -174,6 +186,6 @@ def billing_export():
 
 
 @ai_platform_bp.get('/tasks')
-@tool_admin
+@platform_access('ai_tasks:view')
 def task_monitor():
     return monitor.tasks(request.args.get('status',''),request.args.get('page',1,type=int))

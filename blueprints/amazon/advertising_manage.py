@@ -34,10 +34,32 @@ from services import ads_display
 from services.keyword_translation_service import enrich_rows as enrich_search_translations
 from services.ads_history_audit import track_write
 from blueprints.user_auth import login_required
+from services.permissions_service import get_user_permission_codes
 from services.cron_tasks.execution import resource_guard
 from services.shop_service import get_ads_api_client, get_shop_by_id, get_all_active_shops
 
 advertising_manage_bp = Blueprint('advertising_manage', __name__, url_prefix='/api/cpc')
+
+
+@advertising_manage_bp.before_request
+def authorize_cpc():
+    """覆盖所有 CPC 路由，在资源锁、写入审计和对外请求前校验。"""
+    if request.method != 'OPTIONS':
+        return _check_cpc_access()
+
+
+@login_required
+def _check_cpc_access():
+    codes = set(get_user_permission_codes(request.current_user['id']))
+    if 'amazon_listings:page' not in codes:
+        return jsonify(status='error', message='没有 CPC 页面访问权限'), 403
+    # 两个建议接口仅查询，其他非读取操作默认要求管理权限。
+    read_only = request.method in ('GET', 'HEAD') or request.endpoint in {
+        'advertising_manage.keyword_bid_recommendations',
+        'advertising_manage.target_bid_recommendations',
+    }
+    if not read_only and 'cpc:manage' not in codes:
+        return jsonify(status='error', message='当前仅可查看广告，修改与同步需要 CPC 广告管理权限'), 403
 
 
 # =================================================================

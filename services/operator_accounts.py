@@ -7,6 +7,7 @@ import hashlib
 import re
 import uuid
 import pymysql
+from services.permissions.authority import Authority
 from services.mysql_service import get_db_connection
 from services.listing_performance.common import DomainError, positive_id
 
@@ -67,7 +68,10 @@ def create(body, created_by):
     locked = False
     try:
         with conn.cursor() as cur:
-            get_user(cur, created_by)
+            scope = Authority(cur, created_by, write=True)
+            scope.require(None if kind == 'ai' else 'system:user_manage')
+            if not scope.admin and not scope.assignable_roles(cur):
+                raise DomainError('没有可分配的下级角色，不能新增人员', 403)
             # 多进程同时新增 AI 也只能建立一个；锁在提交/回滚后释放。
             if kind == 'ai':
                 cur.execute("SELECT GET_LOCK('erp:create_ai_operator',5) acquired")
@@ -113,10 +117,16 @@ def listing(params):
             cur.execute('''SELECT id,uuid,username,nickname,avatar,email,phone,status,account_type,last_login_at,created_at
                 FROM users'''+where+' ORDER BY id DESC LIMIT %s OFFSET %s',(*args,size,(page-1)*size))
             rows=cur.fetchall()
+            grouped = {u['id']: [] for u in rows}
+            if grouped:
+                cur.execute('''SELECT ur.user_id,r.id,r.name,r.code FROM roles r JOIN user_roles ur ON ur.role_id=r.id
+                    WHERE ur.user_id IN %s AND r.status=1 ORDER BY r.id''', (tuple(grouped),))
+                for role in cur.fetchall():
+                    grouped[role.pop('user_id')].append(role)
             for user in rows:
-                cur.execute('''SELECT r.id,r.name,r.code FROM roles r JOIN user_roles ur ON ur.role_id=r.id
-                    WHERE ur.user_id=%s AND r.status=1''',(user['id'],))
-                user['roles']=cur.fetchall()
-            return {'list':rows,'total':total,'page':page,'page_size':size}
+                user['roles'] = grouped[user['id']]
+            cur.execute("SELECT EXISTS(SELECT 1 FROM users WHERE account_type='ai') present")
+            return {'list':rows,'total':total,'page':page,'page_size':size,
+                    'has_ai_account':bool(cur.fetchone()['present'])}
     finally:
         conn.close()

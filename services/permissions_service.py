@@ -3,6 +3,7 @@ RBAC 权限服务模块
 提供用户权限查询、权限校验等核心功能
 """
 from services.mysql_service import get_db_connection
+from services.permissions.authority import effective
 
 
 def get_user_permissions(user_id):
@@ -13,34 +14,7 @@ def get_user_permissions(user_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            # 1. 获取角色授予的权限
-            cursor.execute("""
-                SELECT DISTINCT p.id, p.code, p.name, p.type, p.module
-                FROM permissions p
-                INNER JOIN role_permissions rp ON p.id = rp.permission_id
-                INNER JOIN user_roles ur ON rp.role_id = ur.role_id
-                INNER JOIN roles r ON ur.role_id = r.id
-                WHERE ur.user_id = %s AND r.status = 1
-            """, (user_id,))
-            role_perms = {row['id']: row for row in cursor.fetchall()}
-
-            # 2. 获取用户直接权限（覆盖角色权限）
-            cursor.execute("""
-                SELECT p.id, p.code, p.name, p.type, p.module, up.is_grant
-                FROM permissions p
-                INNER JOIN user_permissions up ON p.id = up.permission_id
-                WHERE up.user_id = %s
-            """, (user_id,))
-            user_perms = cursor.fetchall()
-
-            # 3. 合并：用户直接拒绝的权限去掉，直接授予的加上
-            for row in user_perms:
-                if row['is_grant'] == 0:
-                    role_perms.pop(row['id'], None)
-                else:
-                    role_perms[row['id']] = row
-
-            return list(role_perms.values())
+            return effective(cursor, user_id)
     finally:
         conn.close()
 
@@ -90,47 +64,6 @@ def get_role_permissions(role_id):
         conn.close()
 
 
-def set_role_permissions(role_id, permission_ids):
-    """
-    批量设置角色权限（全量覆盖）
-    permission_ids: [1, 2, 3, ...]
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("DELETE FROM role_permissions WHERE role_id = %s", (role_id,))
-            for pid in permission_ids:
-                cursor.execute(
-                    "INSERT INTO role_permissions (role_id, permission_id) VALUES (%s, %s)",
-                    (role_id, pid)
-                )
-            conn.commit()
-    except Exception as e:
-        conn.rollback()
-        raise e
-    finally:
-        conn.close()
-
-
-def set_user_roles(user_id, role_ids):
-    """批量设置用户角色（全量覆盖）"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("DELETE FROM user_roles WHERE user_id = %s", (user_id,))
-            for rid in role_ids:
-                cursor.execute(
-                    "INSERT INTO user_roles (user_id, role_id) VALUES (%s, %s)",
-                    (user_id, rid)
-                )
-            conn.commit()
-    except Exception as e:
-        conn.rollback()
-        raise e
-    finally:
-        conn.close()
-
-
 # ========== 用户直接权限 ==========
 
 def get_user_direct_permissions(user_id):
@@ -143,28 +76,6 @@ def get_user_direct_permissions(user_id):
                 WHERE user_id = %s AND is_grant = 1
             """, (user_id,))
             return [row['permission_id'] for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-def set_user_permissions(user_id, permission_ids):
-    """
-    设置用户直接权限（全量覆盖，仅授予）
-    permission_ids: [1, 2, 3, ...]
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("DELETE FROM user_permissions WHERE user_id = %s", (user_id,))
-            for pid in permission_ids:
-                cursor.execute(
-                    "INSERT INTO user_permissions (user_id, permission_id, is_grant) VALUES (%s, %s, 1)",
-                    (user_id, pid)
-                )
-            conn.commit()
-    except Exception as e:
-        conn.rollback()
-        raise e
     finally:
         conn.close()
 
@@ -225,12 +136,14 @@ def delete_permission(perm_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT id FROM permissions WHERE id = %s", (perm_id,))
+            cursor.execute("SELECT id FROM permissions WHERE id = %s FOR UPDATE", (perm_id,))
             if not cursor.fetchone():
                 raise ValueError("权限不存在")
+            cursor.execute("SELECT id FROM menus WHERE permission_id = %s LIMIT 1 FOR UPDATE", (perm_id,))
+            if cursor.fetchone():
+                raise ValueError("仍有菜单使用该权限，请先更改菜单绑定")
             cursor.execute("DELETE FROM role_permissions WHERE permission_id = %s", (perm_id,))
             cursor.execute("DELETE FROM user_permissions WHERE permission_id = %s", (perm_id,))
-            cursor.execute("UPDATE menus SET permission_id = NULL WHERE permission_id = %s", (perm_id,))
             cursor.execute("DELETE FROM permissions WHERE id = %s", (perm_id,))
             conn.commit()
     except Exception as e:
@@ -241,6 +154,23 @@ def delete_permission(perm_id):
 
 
 # ========== 菜单 CRUD ==========
+
+def _validate_menu(cur, values, menu_id=None):
+    """导航栏只展示分组及其子项。锁住目录，避免并发改父级形成循环。"""
+    cur.execute('SELECT id,parent_id FROM menus ORDER BY id FOR UPDATE')
+    parents = {r['id']: r['parent_id'] or 0 for r in cur.fetchall()}
+    if menu_id is not None and menu_id not in parents:
+        raise ValueError('菜单不存在，请刷新')
+    if 'parent_id' in values:
+        parent = values['parent_id']
+        if type(parent) is not int or (parent and (parents.get(parent) != 0 or parent == menu_id)):
+            raise ValueError('请选择有效的一级菜单作为父菜单')
+        if parent and menu_id in parents.values():
+            raise ValueError('请先移走子菜单，再修改所属分组')
+    if values.get('permission_id') is not None:
+        cur.execute('SELECT id FROM permissions WHERE id=%s FOR UPDATE', (values['permission_id'],))
+        if not cur.fetchone():
+            raise ValueError('关联权限不存在，请刷新')
 
 def get_all_menus():
     """获取全部菜单列表（管理员用，含权限信息）"""
@@ -265,6 +195,7 @@ def create_menu(parent_id, label, path='', icon='', permission_id=None, sort_ord
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            _validate_menu(cursor, {'parent_id': parent_id, 'permission_id': permission_id})
             cursor.execute("""
                 INSERT INTO menus (parent_id, label, path, icon, permission_id, sort_order, status)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
@@ -287,6 +218,7 @@ def update_menu(menu_id, **kwargs):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            _validate_menu(cursor, updates, menu_id)
             fields = list(updates.keys())
             sql = "UPDATE menus SET " + ", ".join([f"{f} = %s" for f in fields]) + " WHERE id = %s"
             params = [updates[f] for f in fields] + [menu_id]
@@ -312,7 +244,7 @@ def delete_menu(menu_id):
                 cursor.execute(f"""
                     SELECT id FROM menus WHERE parent_id IN ({placeholders})
                 """, tuple(to_check))
-                children = [row['id'] for row in cursor.fetchall()]
+                children = [row['id'] for row in cursor.fetchall() if row['id'] not in ids_to_delete]
                 ids_to_delete.extend(children)
                 to_check = children
             placeholders = ','.join(['%s'] * len(ids_to_delete))

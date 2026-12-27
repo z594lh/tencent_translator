@@ -22,8 +22,55 @@
 from flask import Blueprint, request, jsonify
 from services.inbound.shipping import VALID, UNAMBIGUOUS
 from services.mysql_service import get_db_connection
+from services.permissions_service import get_user_permission_codes
+from blueprints.user_auth import login_required
 
 options_bp = Blueprint('options', __name__, url_prefix='/api/options')
+
+
+# 选项由多个业务共用，按实际使用页面取并集，新增接口默认不开放。
+_OPTION_PAGES = {
+    'option_shops': {'shops:page', 'amazon_orders:page', 'amazon_listings:page', 'amazon_inventory:page',
+                     'amazon_inbound_plans:page', 'amazon_invoice_export:export', 'reports:page',
+                     'reports_advertising:page', 'pricing:calculate', 'fba_tools:generate'},
+    'option_suppliers': {'suppliers:page', 'purchase_orders:page'},
+    'option_products': {'products:page', 'amazon_orders:page', 'fba_tools:generate', 'pricing:calculate',
+                        'purchase_orders:page'},
+    'option_product_categories': {'products:page', 'products_categories:page'},
+    'option_logistics_providers': {'logistics_providers:page', 'logistics_waybills:page',
+                                   'amazon_inbound_plans:page', 'amazon_invoice_export:export', 'fba_tools:generate'},
+    'option_users': {'transactions:page', 'system:user_manage'},
+    'option_amazon_warehouses': {'amazon_inbound_plans:page', 'amazon_shipments:warehouses'},
+    'option_amazon_shipments': {'logistics_waybills:page', 'amazon_inbound_plans:page'},
+    'option_amazon_inbound_plans': {'amazon_inbound_plans:page', 'amazon_invoice_export:export', 'fba_tools:generate'},
+    'option_product_board_filters': {'product_board:page'},
+    'option_ad_campaigns': {'reports_advertising:page'},
+    'option_ad_groups': {'reports_advertising:page'},
+    'option_ad_asins': {'reports_advertising:page'},
+    'option_ad_products': {'reports_advertising:page'},
+    'option_amazon_listing_variants': {'amazon_listings:page'},
+    'option_transaction_categories': {'transactions:page'},
+    'option_fba_storage_fee_filters': {'reports:page'},
+}
+
+
+@options_bp.before_request
+def authorize_options():
+    if request.method != 'OPTIONS':
+        return _check_options()
+
+
+@login_required
+def _check_options():
+    allowed = _OPTION_PAGES.get(request.endpoint.rsplit('.', 1)[-1], set())
+    if allowed.isdisjoint(get_user_permission_codes(request.current_user['id'])):
+        return jsonify(status='error', message='无权读取此类选项'), 403
+
+
+@options_bp.after_request
+def private_options(response):
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
 
 
 def _get_conn():
