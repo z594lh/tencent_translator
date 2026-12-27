@@ -3,6 +3,10 @@ from flask import Blueprint, request, Response
 from services.ai.billing import reports
 from blueprints.ai_http import protected
 from services.ai import tools
+from services.ai.actions import policy as actions
+from services.ai.approvals import queries as approvals, service as reviews
+from services.ai_chat import queue as personal_queue
+from services.ai.plans import confirmations
 from services.ai.tasks import monitor
 from services.ai.providers import policy, registry
 from services.ai.tools import tool_activity
@@ -13,6 +17,76 @@ from services.listing_performance.common import DomainError
 ai_platform_bp = Blueprint('ai_platform', __name__, url_prefix='/api/ai')
 tool_admin = protected('ai_tools:manage')
 prompt_admin = protected('ai_prompts:manage')
+approval_access = protected('ai_approvals:view')
+
+
+@ai_platform_bp.get('/approvals')
+@approval_access
+def approval_list():
+    return approvals.listing(request.current_user['id'],request.args)
+
+
+@ai_platform_bp.get('/approvals/count')
+@approval_access
+def approval_count():
+    return approvals.listing(request.current_user['id'],{},badge=True)
+
+
+@ai_platform_bp.get('/approvals/<int:pid>')
+@approval_access
+def approval_detail(pid):
+    return reviews.detail(request.current_user['id'],pid,request.args.get('source'))
+
+
+@ai_platform_bp.post('/approvals/<int:pid>/recheck')
+@approval_access
+def approval_recheck(pid):
+    return reviews.recheck(request.current_user['id'],pid,request.get_json(silent=True),personal_queue.send),202
+
+
+@ai_platform_bp.post('/approvals/preview')
+@approval_access
+def approval_preview():
+    return reviews.batch(request.current_user['id'],request.get_json(silent=True),preview=True)
+
+
+@ai_platform_bp.post('/approvals/batch')
+@approval_access
+def approval_batch():
+    return reviews.batch(request.current_user['id'],request.get_json(silent=True))
+
+
+@ai_platform_bp.get('/actions')
+@protected('ai_actions:view')
+def action_directory():
+    codes=access.authorize(request.current_user['id'],'ai_actions:view')
+    return actions.listing('ai_actions:edit' in codes)
+
+
+@ai_platform_bp.put('/actions')
+@protected('ai_actions:view')
+def publish_action():
+    actor=request.current_user['id']
+    access.authorize(actor,'ai_actions:edit')
+    return actions.publish(request.get_json(silent=True),actor)
+
+
+@ai_platform_bp.get('/daily-plans/<plan_id>/confirmation')
+@protected('ai_operations:manage')
+def daily_confirmation(plan_id):
+    return confirmations.view(plan_id,request.current_user['id'],daily=True)
+
+
+@ai_platform_bp.post('/daily-plans/<plan_id>/confirmation')
+@protected('ai_operations:manage')
+def decide_daily(plan_id):
+    return confirmations.decide(plan_id,request.get_json(silent=True),request.current_user['id'],daily=True),202
+
+
+@ai_platform_bp.get('/daily-plans/<plan_id>/confirmation/executions')
+@protected('ai_operations:manage')
+def daily_records(plan_id):
+    return confirmations.records(plan_id,daily=True)
 
 
 def platform_access(read, action=None):

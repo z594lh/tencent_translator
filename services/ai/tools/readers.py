@@ -32,6 +32,9 @@ def read(ctx,name,args):
                 'inventory':content.get('inventory'),'data_gaps':content.get('gaps'),
                 'note':model_text('readers.4ee298ce31c3')}
     query=page(args)
+    from services.ai.actions import candidates
+    if name=='read_ad_actions':
+        return candidates.read(ctx,query)
     if name in EXTRA_TOOLS:
         return extended.read(ctx,name,query)
     if name=='read_storage_fees':
@@ -68,7 +71,10 @@ def read(ctx,name,args):
         return result
     source=SOURCES.get(name)
     if not source:raise DomainError(model_text('readers.no_adapter'),422)
-    result=data.fetch(ctx.data,{'source':source,**query},session=ctx.session,max_bytes=getattr(ctx,'output_budget',data.MAX_DATA_BYTES))
+    source_data=ctx.data
+    if name=='read_current_settings':
+        source_data=dict(ctx.data,catalog=candidates.visible(ctx,ctx.data['catalog']))
+    result=data.fetch(source_data,{'source':source,**query},session=ctx.session,max_bytes=getattr(ctx,'output_budget',data.MAX_DATA_BYTES))
     if name=='read_current_settings':ctx.settings.update(r['ref'] for r in result.get('rows',[]))
     ctx.capture(result)
     return result

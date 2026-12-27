@@ -55,18 +55,24 @@ def validate(value, dataset):
         for row in module['details']:
             word = row['dimensions'].get('customer_search_term') or row['dimensions'].get('keyword_text')
             if isinstance(word, str):known_words.add(word)
+    from services.ai.actions import candidates, policy, registry
     output, seen = [], set()
     for row in value['actions']:
         fields(row, ('ref', 'mode', 'after', 'reason', 'priority', 'evidence_refs', 'observation'), '行动')
         ref = row['ref']
         if not isinstance(ref, str) or ref not in dataset['catalog'] or ref in seen:
             raise DomainError(model_text('plan_contract.d7476dbf3270'), 422)
-        seen.add(ref)
         candidate = dataset['catalog'][ref]
         if row['mode'] not in ('change', 'observe') or (candidate['kind'] == 'observe' and row['mode'] != 'observe'):
             raise DomainError(model_text('plan_contract.99538400fc22'), 422)
         after = row['after']; kind = 'observe' if row['mode'] == 'observe' else candidate['kind']
-        if kind == 'listing_text_update':
+        resolved={}
+        if candidate['kind'] not in registry.LEGACY and candidate['kind']!='observe':
+            if kind=='observe' or not dataset.get('action_policy'):
+                raise DomainError(model_text('actions.invalid'),422)
+            resolved=candidates.resolve(candidate,after)
+            ref=resolved['ref']
+        elif kind == 'listing_text_update':
             source = next((r for r in dataset['content']['listing'] if r['sku'] == candidate['subject']['sku']), {})
             rules = source.get('content_policy') or listing_content_policy.policy(candidate['subject'].get('marketplace_id'), source.get('product_type'), source.get('brand'))
             try:
@@ -87,6 +93,9 @@ def validate(value, dataset):
                 raise DomainError(model_text('plan_contract.37d9991b6d80'),422)
             # 原报表常为0.3000，等值尾零可无损规范为0.30；原回答仍完整保存在usage中。
             after=format(Decimal(after),'.2f')
+        if ref in seen:
+            raise DomainError(model_text('actions.invalid'),422)
+        seen.add(ref)
         if kind != 'observe' and (after == candidate['before'] or
                 (isinstance(after, str) and candidate['unit'] != 'text_list' and number(after) == number(candidate['before']))):
             raise DomainError(model_text('plan_contract.281fb3a8f0e1'), 422)
@@ -113,7 +122,10 @@ def validate(value, dataset):
         text(observation['hypothesis'], '观察假设', 1500)
         text(observation['review_when'], '重评条件', 1500)
         output.append({**candidate, **row, 'after':after, 'evidence_refs':refs, 'observation':observation, 'kind': kind, 'action_id': 'a' + str(len(output)+1),
-                       'execution_status': 'not_implemented', 'execution_available': False})
+                       'execution_status': 'observe_only' if kind=='observe' else 'awaiting_confirmation',
+                       'execution_available': False, **resolved})
+        if kind!='observe' and dataset.get('action_policy'):
+            output[-1].update(policy.approval(output[-1],dataset,dataset.get('daily',False)))
     # 跨字段校验以本方案最终文案为准，标题/亮点不能各自合规却组合触发100476。
     changed = {}
     for action in output:
@@ -125,6 +137,7 @@ def validate(value, dataset):
             listing_content_policy.validate_changes(source.get('fields', {}), changes, source.get('content_policy'))
         except listing_content_policy.ContentError as exc:
             raise DomainError(str(exc), 422) from None
+    candidates.check_combination(output)
     reviews=validate_reviews(value['history_reviews'],dataset,output)
     return {'schema_version': VERSION, 'summary': value['summary'], 'actions': output,
             'notes': value['notes'], 'history_reviews':reviews, 'execution_available': False}

@@ -11,10 +11,13 @@ from services.ai.commerce.catalog import REPORT_PLACEMENTS
 from services.ai.commerce.metrics import ADS_FIELDS, totals, ratios
 
 
+from services.ai.actions import policy, registry
+
+
 def ad_baseline(data,action):
     """按行动对象匹配保存的广告矩阵；组竞价聚合该组，不能只取第一条投放。"""
-    if not action['kind'].startswith('ads_'):return None
-    kind={'ads_bid_update':'spTargeting','ads_budget_update':'spCampaigns'}.get(action['kind'],'spCampaignsPlacement')
+    kind=registry.report(action)
+    if not kind:return None
     module=next((m for m in data['ads'] if m['kind']==kind),None)
     if not module:return None
     subject=action['subject'];matches=[]
@@ -24,7 +27,7 @@ def ad_baseline(data,action):
         if kind=='spCampaignsPlacement' and REPORT_PLACEMENTS.get(dim.get('placement'))!=subject['placement']:continue
         if kind=='spTargeting':
             if str(dim.get('ad_group_id'))!=str(subject['ad_group_id']):continue
-            if subject['entity_type']!='group' and str(dim.get('keyword_id'))!=str(subject['entity_id']):continue
+            if subject.get('entity_type',subject.get('scope'))!='group' and str(dim.get('keyword_id'))!=str(subject['entity_id']):continue
         matches.append(row)
     if not matches:return None
     columns=['window',*ADS_FIELDS,'acos','ctr','cpc'];rows=[]
@@ -35,7 +38,7 @@ def ad_baseline(data,action):
             if line:values.append(dict(zip(matrix['columns'],line)))
         metrics=ratios(totals(values,ADS_FIELDS),True)
         # 截选对象或缺矩阵时不把部分基线声称为完整组值。
-        partial=len(values)!=len(matches) or (kind=='spTargeting' and subject.get('entity_type')=='group' and bool(module.get('omitted_objects')))
+        partial=len(values)!=len(matches) or (kind=='spTargeting' and subject.get('entity_type',subject.get('scope'))=='group' and bool(module.get('omitted_objects')))
         rows.append([window,*[None if partial else metrics.get(k) for k in columns[1:]]])
     return {'periods':{'columns':columns,'rows':rows},'evidence_id':','.join(r['evidence_id'] for r in matches)}
 
@@ -121,7 +124,7 @@ def execute(plan_id, body, actor, authorize):
     ids = body['action_ids']
     if not isinstance(ids, list) or not 1 <= len(ids) <= 12 or any(not isinstance(i, str) or not re.fullmatch(r'a\d{1,2}', i) for i in ids) or len(set(ids)) != len(ids):
         raise DomainError('请选择1到12条不重复行动')
-    plan = plan_store.get(plan_id); require_real(plan)
+    plan = plan_store.get(plan_id,include_events=False); require_real(plan)
     actions = {a['action_id']: a for a in plan['result']['actions']}
     if any(i not in actions or not interfaces.supports(actions[i]) for i in ids):
         raise DomainError('该行动没有正式适配，未提交', 422)
@@ -194,22 +197,26 @@ def with_attempt(receipt, recovery):
 def attempt(plan, action, execution_id, authorize, recovery=None):
     """复用同一正式提交链，调用方必须持有资源锁及显式AI身份。"""
     identity = plan['dataset']['content']['identity']
+    def check():
+        authorize()
+        policy.guard(plan,action,operation_identity.metadata())
+
     stage = 'authorize'
     try:
-        authorize()
+        check()
         stage = 'read_platform'
         current = interfaces.read(identity, action)
         stage = 'prepare_action'
         prepared = interfaces.prepare(identity, action, current)
         # 原广告日志从真实读取的前值留痕，不能沿用陈旧缓存。
         stage = 'cache_ads'
-        if action['kind'].startswith('ads_'): interfaces.cache_ads(identity, action, current)
+        if action['kind'] in registry.LEGACY and action['kind'].startswith('ads_'): interfaces.cache_ads(identity, action, current)
         saved_baseline = baseline(plan, action, {'value': current['value'], 'source': current['source']})
         saved_baseline['prepared'] = prepared
         stage = 'save_baseline'
         with database.transaction(True) as cur: store.prepared(cur, execution_id, saved_baseline)
         stage = 'authorize_before_send'
-        authorize()
+        check()
     except Exception as error:
         receipt = interfaces.failure(error)
         receipt.update(accepted=False, message=str(error) if isinstance(error, (DomainError, interfaces.pricing.PricingError)) else '平台预检未完成，未发送修改')
@@ -222,7 +229,11 @@ def attempt(plan, action, execution_id, authorize, recovery=None):
     with database.transaction(True) as cur:
         store.submitted(cur, execution_id, 'submitting', with_attempt({'accepted': None, 'runtime_mode': interfaces.MODE,
             'message': '已登记发送阶段，进程中断时只回读核对，不自动重发'}, recovery))
-    try: receipt = interfaces.submit(identity, action, current, prepared)
+    try:
+        if action['kind'] in registry.LEGACY:
+            receipt = interfaces.submit(identity, action, current, prepared)
+        else:
+            receipt = interfaces.submit(identity, action, current, prepared,check)
     except Exception as error:
         receipt = interfaces.failure(error)
         receipt['diagnostic'] = execution_diagnostics.capture(error, 'submit_platform', execution_id)

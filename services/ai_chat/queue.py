@@ -12,7 +12,7 @@ from services.listing_performance.common import DomainError,positive_id
 from . import sessions, images
 
 
-def send(actor,body):
+def send(actor,body,*,origin_plan_id=None):
     access.authorize(actor)
     if not isinstance(body,dict) or body.get('confirm_ai') is not True:raise DomainError('请确认发送')
     text=body.get('text','')
@@ -36,6 +36,8 @@ def send(actor,body):
              'product_ids':[str(r['product_id']) for r in rows],'boundaries':[r['scope_key'] for r in rows],
              'products':[products.public(r) for r in rows],'original_session':sid}
     online=chat_tasks.health()['online']
+    if origin_plan_id is not None:
+        payload['origin_plan_id']=str(origin_plan_id)
     with database.transaction(True) as cur:
         cur.execute("SELECT COALESCE(NULLIF(nickname,''),username) name FROM users WHERE id=%s AND status=1 AND account_type='human' FOR UPDATE",(actor,))
         user=cur.fetchone()
@@ -50,6 +52,11 @@ def send(actor,body):
             if any(saved.get(k)!=v for k,v in payload.items() if k!='products'):raise DomainError('发送标识对应其他问题',409)
             return {'id':str(old['id']),'conversation_id':str(old['conversation_id']),'reused':True}
         if not online:raise DomainError('AI 后台未在线，草稿已保留',503)
+        if origin_plan_id is not None:
+            cur.execute("""SELECT t.id FROM ai_approval_rechecks r JOIN ai_tasks t ON t.id=r.task_id
+                WHERE r.origin_plan_id=%s AND r.actor_id=%s AND t.status IN ('queued','running') LIMIT 1""",
+                (origin_plan_id,actor))
+            if cur.fetchone():raise DomainError('该方案已有重新分析任务，请查看个人助手',409)
         for row in sorted(rows,key=lambda r:r['shop_id']):
             products.lock_current(cur,row)
         if sid:
@@ -72,6 +79,9 @@ def send(actor,body):
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'等待助手处理',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))""",
             (single.get('id') if mode=='proposal' else None,sid,key,single.get('scope_key'),token,actor,payload['actor_name'],mode))
         tid=cur.lastrowid
+        if origin_plan_id is not None:
+            cur.execute("""INSERT INTO ai_approval_rechecks(task_id,origin_plan_id,actor_id,created_at)
+                VALUES (%s,%s,%s,UTC_TIMESTAMP(3))""",(tid,origin_plan_id,actor))
         images.bind(cur,actor,ids,tid)
         cur.execute("""INSERT INTO ai_messages (conversation_id,task_id,round_no,event_type,payload_json,payload_hash,created_at)
             VALUES (%s,%s,0,'user_message',%s,%s,UTC_TIMESTAMP(3))""",(sid,tid,dumps(payload),digest(payload)))

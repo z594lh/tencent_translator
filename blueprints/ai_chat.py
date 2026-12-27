@@ -174,7 +174,7 @@ def cancel_chat_task(task_id):
 @record
 def plan_confirmation(plan_id):
     """只读人工方案逐项确认/失效/真实执行状态，不调用平台。"""
-    return confirmations.view(plan_id)
+    return confirmations.view(plan_id,request.current_user['id'])
 
 
 @ai_chat_bp.post('/plans/<plan_id>/confirmation')

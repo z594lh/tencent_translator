@@ -112,6 +112,7 @@ def overview(ctx,snapshot,args):
                     section['recent_history']=history;section['history_note']=model_text('bundles.09145bf51a84')
         result['sections'].append(section)
     result['detail_tools']=['read_data_bundle','read_current_settings','read_observations']
+    if 'read_ad_actions' in snapshot['names']:result['detail_tools'].append('read_ad_actions')
     if 'read_competitors' in snapshot['names']:
         result['detail_tools'].append('read_competitors')
         result['competitor_bound_count']=content.get('competitors',{}).get('bound_count')

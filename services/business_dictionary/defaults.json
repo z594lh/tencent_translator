@@ -585,6 +585,7 @@
         "read_storage_fees": "历史月度仓储费",
         "read_pricing": "售价与成本",
         "read_current_settings": "行动对象与前值",
+        "read_ad_actions": "广告行动与否定规则",
         "read_operations": "人工与AI操作",
         "read_observations": "执行事实与观察",
         "read_plan_history": "历史方案明细",

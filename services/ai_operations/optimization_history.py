@@ -1,6 +1,6 @@
 """每日/人工方案统一查询视图；不复制历史表，不把聊天建议冒充平台已执行。"""
 from services.ai import database
-from datetime import timezone,timedelta
+from datetime import datetime,timezone,timedelta
 from services.listing_performance.common import DomainError,positive_id
 from services.ai.plans import plan_store, executions
 from services.ai_operations import managed_store, daily_runner
@@ -46,6 +46,16 @@ def record(cur,source,row):
     actions=summary.get('actions',[]);actions=actions if isinstance(actions,list) else []
     changes=sum(isinstance(a,dict) and a.get('mode')=='change' for a in actions)
     executed,confirmed=counts(cur,row.get('plan_id')) if current else (0,0)
+    if source=='daily':
+        pending={a['action_id'] for a in actions if a.get('approval')=='confirm'}
+        if row['status'] not in ('completed','partial'):
+            pending.clear()
+        if pending:
+            from services.ai.plans.confirmations import decisions, TTL_HOURS
+            pending.difference_update(decisions(cur,row['plan_id']))
+            if not plan['completed_at'] or plan['completed_at']+timedelta(hours=TTL_HOURS)<=datetime.utcnow():
+                pending.clear()
+        item['summary']['pending_approval']=sorted(pending)
     item['summary']={**item['summary'],'conclusion':summary.get('summary','') if current else LEGACY_MESSAGE,
                      'change_count':changes,'executed_count':executed,'confirmed_count':confirmed}
     if source=='human':

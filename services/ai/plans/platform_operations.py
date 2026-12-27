@@ -1,5 +1,6 @@
 """AI托管正式Amazon通道：明确账户、实时前值、定向更新、只读回查；无模拟分支。"""
 from services.ai import database
+from services.ai.actions import advertising, registry
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import requests
@@ -15,15 +16,7 @@ VERSION = 'amazon-live-v1'
 PLACE_ALIAS = {'PLACEMENT_TOP_OF_SEARCH': 'PLACEMENT_TOP', 'PLACEMENT_PRODUCT_DETAIL': 'PLACEMENT_PRODUCT_PAGE'}
 
 
-def supports(action):
-    """仅开放已经具备定向提交和真实回读的五类行动。"""
-    return (action.get('mode') == 'change' and (
-        action['kind'] == 'listing_text_update' and action['subject'].get('field') in text.FIELDS
-        or action['kind'] == 'listing_price_update' and action['subject'].get('audience') in ('ALL', 'B2B')
-        or action['kind'] == 'ads_budget_update'
-        or action['kind'] == 'ads_placement_update' and action['subject'].get('placement') in
-        ('PLACEMENT_TOP', 'PLACEMENT_REST_OF_SEARCH', 'PLACEMENT_PRODUCT_PAGE')
-        or action['kind'] == 'ads_bid_update' and action['subject'].get('entity_type') in ('group', 'keyword', 'target')))
+supports = registry.supports
 
 
 def resource_key(identity, ref):
@@ -35,7 +28,7 @@ def resource_key(identity, ref):
 def lock_key(identity, action):
     """共享活动/同SKU整块互斥，避免不同ASIN或广告位覆盖同一设置。"""
     subject = action['subject']
-    resource = ('listing', subject['sku']) if action['kind'].startswith('listing_') else ('campaign', subject['campaign_id'])
+    resource = ('listing', subject['sku']) if action['kind'].startswith('listing_') else ('campaign', subject.get('campaign_id') or 'create')
     return resource_key(identity, dumps(resource))
 
 
@@ -124,6 +117,8 @@ def ads_read(identity, action):
 def read(identity, action):
     """读取真实设置，Listing保留语言与受众，返回临时客户端但不将其序列化。"""
     shop = account(identity)
+    if action['kind'] not in registry.LEGACY:
+        return advertising.read(identity,action)
     if action['kind'].startswith('ads_'): return ads_read(identity, action)
     subject = action['subject']
     client, ctx = pricing.account(identity['id'], subject['sku'])
@@ -149,6 +144,8 @@ def read(identity, action):
 def prepare(identity, action, current):
     """在提交前构建定向请求与持久核对依据，验证后才可登记发送阶段。"""
     subject, kind = action['subject'], action['kind']
+    if kind not in registry.LEGACY:
+        return advertising.prepare(identity,action,current)
     if not equal(action, current['value'], action['before']):
         raise DomainError('平台前值与AI资料不一致，本次未提交；请在下一轮重新分析', 409)
     if kind.startswith('ads_'):
@@ -206,9 +203,11 @@ def cache_ads(identity, action, current):
         if cur.rowcount > 1: raise DomainError('广告缓存对象重复，已回滚缓存，未提交平台修改', 409)
 
 
-def submit(identity, action, current, prepared):
+def submit(identity, action, current, prepared, authorize=None):
     """唯一真实写入口；客户端自动写原日志，结果不明确时绝不循环重试。"""
     account(identity)
+    if action['kind'] not in registry.LEGACY:
+        return dict(advertising.submit(identity,action,current,prepared,authorize),runtime_mode=MODE)
     client, kind, subject = current['client'], action['kind'], action['subject']
     if kind.startswith('listing_'):
         response = client.patch_listings_item(subject['sku'], prepared['patches'], product_type=prepared['product_type'])
@@ -271,6 +270,9 @@ def link_history(identity, action, receipt):
 
 def verify(identity, action, prepared, receipt):
     """从平台重新获取属性并比对持久提交依据，不依赖短期签名或本地缓存。"""
+    if action['kind'] not in registry.LEGACY:
+        account(identity)
+        return dict(advertising.verify(identity,action,prepared,receipt),runtime_mode=MODE)
     current = read(identity, action)
     matched, issues = equal(action, current['value'], action['after']), []
     kind, state = action['kind'], 'pending'

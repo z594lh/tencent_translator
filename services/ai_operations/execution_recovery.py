@@ -34,6 +34,7 @@ def validate_record(cur, record, plan, run, version):
     action = next((a for a in plan['result']['actions'] if a['action_id'] == record['action_id']), None)
     if (record['runtime_mode'] != 'real' or record['status'] != 'not_sent' or receipt.get('accepted') is not False
             or record['plan_id'] != plan['id'] or not action or action != record['action']
+            or action.get('approval','auto')!='auto'
             or not action['kind'].startswith('ads_') or not platform.supports(action)):
         raise DomainError('仅能补执行原方案中确定未发送的广告，成功或未知项不能重发', 409)
     attempts = receipt.get('recovery_attempts') or []

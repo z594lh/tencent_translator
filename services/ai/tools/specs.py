@@ -16,7 +16,7 @@ COMPETITORS = deepcopy(PAGE)
 COMPETITORS['properties']['window']['enum']=['all']
 
 READ_TOOLS=EXTRA_TOOLS+('read_listing','read_business','read_advertising','read_keywords','read_keyword_history','read_competitors','read_storage_fees','read_pricing',
-            'read_current_settings','read_operations','read_observations','read_plan_history','read_chat_history')
+            'read_current_settings','read_ad_actions','read_operations','read_observations','read_plan_history','read_chat_history')
 BUNDLE={'type':'object','properties':{'queries':{'type':'array','minItems':1,'maxItems':4,'items':{
     'type':'object','properties':{'tool':{'type':'string','enum':list(READ_TOOLS)},**deepcopy(PAGE['properties'])},
     'required':['tool'],'additionalProperties':False}}},'required':['queries'],'additionalProperties':False}
@@ -61,6 +61,7 @@ def definitions():
         definition('read_storage_fees',model_text('specs.15c60968c467'),COMPETITORS),
         definition('read_competitors',model_text('specs.f737ac3ab34b'),COMPETITORS),
         definition('read_pricing',model_text('specs.eb3911b32a70')),
+        definition('read_ad_actions',model_text('specs.read_ad_actions')),
         definition('read_current_settings',model_text('specs.8d2667ce8c8c')),
         definition('read_operations',model_text('specs.bb8309244227')),
         definition('read_observations',model_text('specs.fd6a72680bed')),

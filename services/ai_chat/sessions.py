@@ -1,5 +1,6 @@
 """会话目录、所有者及商品授权。只在首次发送的事务中创建会话。"""
 from services.ai import database
+from services.ai.approvals.rules import can_approve
 import json
 from services.ai.conversations.personal_access import scope_filter, invalid_accounts, require
 from services.ai.providers import registry as models
@@ -40,7 +41,7 @@ def listing(actor,params):
             row['shop']=json.loads(row['shop'] or 'null')
             row.update(id=str(row['id']),unread=bool(row['unread']),products=json.loads(row['products'] or '[]'))
     return {'viewer_id':str(actor),'list':rows,'has_more':len(page_rows)>30,
-            'worker':chat_tasks.health(),'capabilities':{'models':models.choices(),'confirm_execution':'ai_chat:execute' in codes}}
+            'worker':chat_tasks.health(),'capabilities':{'models':models.choices(),'confirm_execution':can_approve(codes,False)}}
 
 
 def change(actor,sid,body):

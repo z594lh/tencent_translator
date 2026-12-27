@@ -1,5 +1,6 @@
 """原生工具调用任务；长期上下文仅问答，工具数据只在本任务循环内回传。"""
 from services.ai import database
+from services.ai.approvals import feedback
 from services.listing_performance.common import DomainError
 from services.ai.prompts.language import text as model_text
 from services.ai.prompts import language
@@ -61,6 +62,7 @@ def prepare(data,queue_task=None,*,request=None):
     if 'read_observations' not in prepared['tools_snapshot']['names']:
         raise DomainError(model_text('conversation.9e8f9a71729c'),422)
     prepared['conversation']['purpose']='daily'
+    feedback.attach(prepared,store.scope(data['content']['identity'])[1],0)
     return prepared,session
 
 

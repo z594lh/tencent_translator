@@ -1,5 +1,6 @@
 """个人对话与托管指导共用的资料冻结、工具路由和流式调用。"""
 from services.ai.conversations import conversation
+from services.ai.approvals import feedback
 from services.ai.plans import plans
 from services.ai.prompts import prompt_settings
 from services.ai import tools
@@ -35,6 +36,8 @@ def prepare(task,session,target,clock):
     selected=[{'product_id':str(r['product_id']),'shop_id':str(r['shop_id']),'shop':r['shop_name'],
                'marketplace_id':r['marketplace_id'],'asin':r['asin'],'sku':r['sku'],'name':r['product_name']} for r in rows]
     prepared['scope']['products']=selected
+    if personal and mode=='proposal':
+        feedback.attach(prepared,rows[0]['scope_key'],session['owner_user_id'])
     if not personal:
         prepared['scope']['identity']=rows[0]['identity']
     if mode=='discussion':
@@ -44,7 +47,11 @@ def prepare(task,session,target,clock):
 
 
 def router(target,clock,session,prepared):
+    from services.ai.actions import policy
+    from services.ai.prompts.language import bind
     rows={str(r['product_id']):r for r in target['targets']}
+    with bind(prepared['prompt_snapshot']['config']):
+        rules=policy.snapshot() if rows else None
     cache={}
     def dispatch(ctx,menu,name,args):
         if name not in menu['names'] or name=='read_chat_history' or not rows:
@@ -57,6 +64,7 @@ def router(target,clock,session,prepared):
             cache[key]=ProductSnapshot(rows[key],clock,prepared['prompt_snapshot'])
         snapshot=cache[key]
         dataset=snapshot.ensure(name,menu['names'])
+        dataset['action_policy']=rules
         current=conversation.ToolContext(dataset,session,'chat')
         current.snapshot=snapshot
         current.output_budget=ctx.output_budget

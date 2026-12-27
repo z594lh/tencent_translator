@@ -38,6 +38,7 @@ def summarize(plan,records):
             'analysis_provider':(plan.get('usage') or {}).get('provider'),'execution_mode':'real',
             'conversation_id':plan.get('ai_call',{}).get('prompt',{}).get('conversation',{}).get('id'),
             'analysis_rounds':(plan.get('usage') or {}).get('round_count',1),
+            'pending_approval':[a['action_id'] for a in actions if a.get('approval')=='confirm'],
             'change_count':sum(a['mode']=='change' for a in actions),'observe_count':sum(a['mode']=='observe' for a in actions),
             'executed_count':len(records),'confirmed_count':sum(r['status']=='confirmed' for r in records),
             'observing_count':len(watching),
@@ -106,7 +107,7 @@ def run_one(managed_id,actor=None,source='manual',now=None,authorize=None,task=N
             if plan['status']!='ready':raise DomainError(plan.get('message') or '未形成有效方案',409)
             actions=plan['result']['actions'];unsupported=[]
             for action in executions.order_actions(actions):
-                if action['mode']!='change':continue
+                if action['mode']!='change' or action.get('approval')=='confirm':continue
                 if not interfaces.supports(action):unsupported.append(action['action_id']);continue
                 active()
                 operation={'listing_text_update':'text','listing_price_update':'price'}.get(action['kind'],'update')
@@ -125,7 +126,8 @@ def run_one(managed_id,actor=None,source='manual',now=None,authorize=None,task=N
             conversation_store.execution_feedback(plan,records,'partial' if partial else 'completed',
                                                    '本次正式执行及独立回读已结束',task=task)
             store.update(run['id'],'partial' if partial else 'completed',
-                '今日分析执行已结束，部分行动待核对' if partial else '今日优化已完成；观察期内的原调整未重复提交',
+                ('今日分析执行已结束，部分行动待核对' if partial else '今日优化已完成')+
+                ('，另有行动待人工审批' if summary['pending_approval'] else ''),
                 summary=summary,done=True,task=task)
         except Exception as error:
             message=str(error) if isinstance(error,DomainError) else '每日流程未完成；已保存的方案/执行保留，请查看详情，不自动重复提交'

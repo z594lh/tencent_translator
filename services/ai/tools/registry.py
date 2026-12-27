@@ -12,6 +12,7 @@ from .domains import DIRECTORY, EXTRA_TOOLS
 def check_schema(cur):
     """只读预检工具、自然问答和摘要结构；不注册任务或调用模型。"""
     for table,fields in (('ai_tools','tool_name,enabled,description,revision'),
+            ('ai_action_policies','revision,config_json,config_hash,actor_id,created_at'),
             ('ai_chat_turns','id,conversation_id,source_key,question,answer,content_hash'),
             ('ai_chat_summaries','id,request_key,source_hash,status,summary_text,covered_turn_id'),
             ('ai_prompt_profiles','id,revision,published_version_id,draft_json'),

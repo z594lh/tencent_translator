@@ -8,16 +8,28 @@ from services.ai.conversations import conversation_store
 from services.ai.tasks import chat_tasks, schedule
 from services.ai.workspace.binding import execution_identity
 from services.ai.workspace import access
+from services.ai.approvals import rules
 from services.ai.core.codec import dumps, digest
 
 
 def consume(task,*,stopping):
     """明确确认的人工操作始终复核本人执行权限和商品范围。"""
+    frozen=conversation_store.checked(task,'input_json','input_hash')
+    daily=frozen.get('daily_review',False)
     def permitted():
         current,personal,target=chat_tasks.checked_task(task['id'])
-        if not personal or personal.get('owner_user_id')!=current['actor_id']:
+        if frozen.get('approval_version') and not rules.can_approve(access.authorize(current['actor_id'],'ai_approvals:approve'),daily):
+            raise DomainError('审批权限已变更，已停止执行',403)
+        if daily:
+            access.authorize(current['actor_id'],'ai_operations:manage')
+            access.authorize(current['actor_id'],'ai_chat:execute')
+            if (not personal or personal.get('owner_user_id') or not target['enabled']
+                    or target['id']!=current['managed_id'] or target['current_conversation_id']!=personal['id']):
+                raise DomainError('原托管已暂停或会话已变化',409)
+        elif not personal or personal.get('owner_user_id')!=current['actor_id']:
             raise DomainError('人工执行必须来自本人对话',403)
-        access.product(task['actor_id'],target,'ai_chat:execute')
+        else:
+            access.product(task['actor_id'],target,'ai_chat:execute')
         chat_tasks.require_running(task,stopping)
         return target
     permitted()
@@ -26,7 +38,10 @@ def consume(task,*,stopping):
 
 def process(task,permitted):
     """在同ASIN双锁内执行已确认子集；依赖未确认则不提交后项，部分失败逐项保留。"""
-    plan,origin,session,managed=confirmations.source(task['plan_id'])
+    daily=conversation_store.checked(task,'input_json','input_hash').get('daily_review',False)
+    plan,origin,session,managed=confirmations.source(task['plan_id'],daily)
+    if task['conversation_id']!=session['id']:
+        raise DomainError('确认任务与原会话不符',409)
     with schedule.lock(managed),plans.lock(managed['shop_id'],managed['asin']):
         frozen=conversation_store.checked(task,'input_json','input_hash')
         with database.transaction() as cur:
@@ -42,7 +57,7 @@ def process(task,permitted):
             if str(executor['id'])!=frozen['executor_user_id']:raise DomainError('AI执行人已变化，请重新分析并确认',409)
             # 暂停后允许人工接管 SKU，仍必须核对本人权限和确认时冻结的 AI 执行账号。
             if latest['id'] and latest['enabled']:execution_identity(latest)
-            snapshot=confirmations.view(plan['id'])
+            snapshot=confirmations.view(plan['id'],task['actor_id'],daily)
             rows={a['action_id']:a for a in snapshot['actions']}
             if any(rows[aid]['invalid_reason'] for aid in ids):raise DomainError('原建议已失效，未继续提交，请重新分析',409)
         active()

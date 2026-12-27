@@ -10,6 +10,7 @@ DIRECTORY = {
     'read_business': ('经营', '经营日报 · 销售趋势'),
     'read_sku_profit': ('经营', 'SKU 利润与成本构成'),
     'read_advertising': ('广告', '广告汇总 · 广告活动 · 搜索词 · 投放对象 · 广告位'),
+    'read_ad_actions': ('广告', '广告行动与否定规则'),
     'read_current_settings': ('广告', '投放与商品设置'),
     'read_ad_groups': ('广告', '广告组'),
     'read_storage_fees': ('库存', '仓储费 · 费用预估'),

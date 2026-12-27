@@ -54,7 +54,13 @@ def version(row):
     if digest(config)!=row['config_hash']:raise DomainError('提示词版本hash不一致，未调用AI',503)
     if not isinstance(config,dict):raise DomainError('提示词版本结构无效，未调用AI',503)
     if config.get('schema')!=SCHEMA:return None
-    return validate(config)
+    result=validate(config)
+    # 只升级旧版未定制的默认协议，原始发布记录及已冻结的任务不变。
+    if 'specs.read_ad_actions' not in config.get('language',{}):
+        for row in language.CATALOG:
+            if row.get('previous_default')==result['language'][row['key']]:
+                result['language'][row['key']]=row['default']
+    return result
 
 
 def active(cur):

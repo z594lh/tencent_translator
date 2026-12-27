@@ -1,5 +1,6 @@
 """连续托管记忆：历史结论、执行快照与观察周期；不调用模型，不生成虚构效果。"""
 from services.ai import database
+from services.ai.actions import registry
 from services.ai.prompts.language import text as model_text
 
 from datetime import date, datetime, timedelta, timezone
@@ -51,11 +52,20 @@ def build(pack,data,management):
             cur.execute('SELECT action_id,status,verified_at FROM ai_executions WHERE plan_id=%s ORDER BY id',(plan['id'],))
             completed=cur.fetchall()
             actual={r['action_id']:r['status'] for r in completed}
+            decisions=confirmations.decisions(cur,plan['id']) if any(
+                a.get('approval')=='confirm' for a in (plan.get('result') or {}).get('actions',[])) else {}
             for action in (plan.get('result') or {}).get('actions',[]):
                 if action['mode']=='change' and action['action_id'] not in actual:
+                    status='not_started'
+                    if action.get('approval')=='confirm':
+                        decision=decisions.get(action['action_id'])
+                        expired=plan['completed_at']+timedelta(hours=confirmations.TTL_HOURS)<=management['now'].replace(tzinfo=None)
+                        status=('expired' if expired else 'awaiting_confirmation') if not decision else (
+                            'human_rejected' if decision['decision']=='reject' else decision['task_status'] or 'queued')
+                        actual[action['action_id']]=status
                     context['unstarted_actions'].append({'plan_id':plan['id'],'run_id':str(row['managed_run_id']),
                         'action_id':action['action_id'],'ref':action['ref'],'label':action['label'],
-                        'status':'not_started','note':model_text('management_context.f3c14d09dab4')})
+                        'status':status,'note':model_text('management_context.f3c14d09dab4')})
             context['recent_runs'].append({'run_id':str(row['managed_run_id']),'run_date':row['management_date'],
                 'conversation_id':plan['ai_call']['prompt']['conversation']['id'],
                 'status':row['daily_status'],'executions':completed,'plan_id':plan['id'],'report_date':plan['report_date'],
@@ -132,7 +142,8 @@ def post_evidence(pack,action,start,end):
     """读精确观察区间，不受页面前6个对象逐日明细的裁剪影响；缺报告不补零。"""
     report_end=day(pack['time']['report_end'])
     business=business_evidence(pack,action,start,end)
-    if action['kind'] in ('listing_text_update','listing_price_update'):
+    kind=registry.report(action)
+    if not kind:
         snap=pack['keywords'].get('snapshot') or {}
         needs_keywords=any(m in ('organic_rank','sponsored_rank','traffic_share','organic_share','sponsored_share','weekly_impressions') for m in action['observation']['metrics'])
         return {'source':model_text('management_context.4deb6f8ef4d9'),'ready':business['ready'] and (not needs_keywords or bool(snap.get('record_date') and day(snap['record_date'])>=end and report_end>=end)),
@@ -140,7 +151,6 @@ def post_evidence(pack,action,start,end):
                 'snapshot':snap,'items':[{k:r.get(k) for k in ('keyword','organic_rank','sponsored_rank','traffic_share','organic_share')}
                     for r in pack['keywords']['items'] if r['keyword'] in action['observation']['keywords']],
                 'note':model_text('management_context.9b6c448f873e')}
-    kind={'ads_placement_update':'spCampaignsPlacement','ads_budget_update':'spCampaigns'}.get(action['kind'],'spTargeting')
     subject=action['subject'];identity=pack['identity']
     where="shop_id=%s AND report_type=%s AND campaign_id=%s AND currency='USD' AND report_date BETWEEN %s AND %s"
     args=[identity['id'],kind,subject['campaign_id'],start,min(end,report_end)]
@@ -150,7 +160,7 @@ def post_evidence(pack,action,start,end):
         where+=' AND placement IN ('+','.join(['%s']*len(aliases))+')';args.extend(aliases)
     elif kind=='spTargeting':
         where+=' AND ad_group_id=%s';args.append(subject['ad_group_id'])
-        if subject.get('entity_type')!='group':where+=' AND keyword_id=%s';args.append(subject['entity_id'])
+        if subject.get('entity_type',subject.get('scope'))!='group':where+=' AND keyword_id=%s';args.append(subject['entity_id'])
     rows=[]
     if start<=report_end:
         with database.transaction() as cur:
@@ -165,7 +175,10 @@ def post_evidence(pack,action,start,end):
             'missing_days':sorted(d for d in expected-observed if d<=report_end),
             'not_yet_reported_days':sorted(d for d in expected if d>report_end),
             'metrics':ratios(totals(rows,ADS_FIELDS),True),
-            'scope':'活动广告位' if kind=='spCampaignsPlacement' else '指定组/投放对象',
+            'scope':model_text('actions.campaign_scope') if kind=='spCampaigns' else
+                    model_text('actions.placement_scope') if kind=='spCampaignsPlacement' else
+                    model_text('actions.group_scope') if subject.get('entity_type',subject.get('scope'))=='group' else
+                    model_text('actions.entity_scope'),
             'note':model_text('management_context.4ffadc313296')}
 
 

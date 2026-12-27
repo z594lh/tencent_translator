@@ -25,7 +25,7 @@ NEEDS = {
     'read_business': {'business'}, 'read_pricing': {'pricing'}, 'simulate_price': {'pricing'},
     'read_advertising': {'advertising'}, 'read_operations': {'operations'},
     'read_keywords': {'keywords'}, 'read_keyword_history': {'keywords'},
-    'read_current_settings': SETTINGS, 'read_observations': OBSERVATIONS,
+    'read_ad_actions': {'advertising'}, 'read_current_settings': SETTINGS, 'read_observations': OBSERVATIONS,
     'read_plan_history': OBSERVATIONS, 'submit_optimization_plan': OBSERVATIONS, 'read_storage_fees': {'storage'},
     'read_competitors': {'competitors'}, 'read_chat_history': set(),
 }

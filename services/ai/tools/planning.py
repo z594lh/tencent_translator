@@ -15,6 +15,14 @@ def review_scope(ctx,args):
     refs={r.get('ref') for r in actions if isinstance(r,dict) and isinstance(r.get('ref'),str)}
     mentioned={r.get('execution_id') for r in reviews if isinstance(r,dict) and isinstance(r.get('execution_id'),str)}
     if ctx.purpose!='daily':
+        # 新增行动用内容生成独立资源编号，复盘不能只按模板编号过滤。
+        from services.ai.actions import candidates
+        for action in actions:
+            if not isinstance(action,dict) or not isinstance(action.get('ref'),str):continue
+            template=ctx.data.get('ad_candidates',{}).get(action['ref'])
+            if template:
+                try:refs.add(candidates.resolve(template,action.get('after'))['ref'])
+                except DomainError:pass
         for field in ('observations','pending_executions'):
             management[field]=[r for r in management.get(field,[]) if r['ref'] in refs or str(r['execution_id']) in mentioned]
     return management
@@ -47,7 +55,9 @@ def repair_hint(ctx,args):
                         candidates.add(ref)
             else:
                 action_ref=row.get('ref')
-                if isinstance(action_ref,str):candidates.update(ctx.data.get('catalog',{}).get(action_ref,{}).get('evidence_refs',[]))
+                if isinstance(action_ref,str):
+                    candidate=ctx.data.get('catalog',{}).get(action_ref) or ctx.data.get('ad_candidates',{}).get(action_ref,{})
+                    candidates.update(candidate.get('evidence_refs',[]))
             candidates&=ctx.evidence;related.update(candidates)
             if field=='actions':
                 from services.ai.tools.specs import OBSERVATION
@@ -77,10 +87,11 @@ def submit(ctx,args):
     management=review_scope(ctx,args)
     known={str(r['execution_id']) for key in ('observations','pending_executions') for r in management.get(key,[])}
     if (ctx.purpose=='daily' and not ctx.observe_checked) or known-ctx.observations:raise DomainError(model_text('planning.dacb61fd518c'),422)
-    provided={**ctx.data,'content':{**ctx.data['content'],'management_context':management}}
+    provided={**ctx.data,'daily':ctx.purpose=='daily','catalog':{**ctx.data['catalog'],**ctx.data.get('ad_candidates',{})},
+              'content':{**ctx.data['content'],'management_context':management}}
     validated=plan_contract.validate(args,provided)
     all_refs={ref for row in validated['actions'] for ref in row['evidence_refs']}
     all_refs.update(ref for review in validated['history_reviews'] for ref in review['evidence_refs'])
     if all_refs-ctx.evidence:raise DomainError(model_text('planning.d915d33d0088'),422)
     ctx.plan=validated;ctx.plan_input_hash=digest(args)
-    return {'status':'validated','action_count':len(validated['actions']),'message':model_text('planning.f076e3283e25')}
+    return {'status':'validated','action_count':len(validated['actions']),'approval_note':model_text('actions.manual'),'message':model_text('planning.f076e3283e25')}

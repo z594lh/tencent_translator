@@ -69,6 +69,8 @@ def start_snapshot(row,clock,frozen,request):
     snapshot=ProductSnapshot(row,clock,frozen)
     data=snapshot.ensure('read_listing',[])
     with bind(frozen['config']):
+        from services.ai.actions import policy
+        data['action_policy']=policy.snapshot()
         describe(data,request)
     refresh_hashes(snapshot.pack,data)
     return snapshot
@@ -115,7 +117,8 @@ def generate(body, actor, check_permissions, management=None,on_registered=None,
         snapshot=start_snapshot(row,{**management,'report_end':body['report_date']},prompt_settings.snapshot(),request)
         pack,data=snapshot.pack,snapshot.data
         prepared, session = conversation.prepare(data,queue_task,request=request)
-        key = digest([data['content_hash'], plan_contract.VERSION, prepared["request"]["model"], prepared["request"]["protocol"], interfaces.VERSION, digest(prepared)])
+        key = digest([data['content_hash'], digest(data['action_policy']), plan_contract.VERSION,
+                      prepared["request"]["model"], prepared["request"]["protocol"], interfaces.VERSION, digest(prepared)])
         previous = plan_store.find(key=key)
         if previous:return reused(previous)
         check_permissions()
@@ -131,8 +134,9 @@ def generate(body, actor, check_permissions, management=None,on_registered=None,
         try:
             result, usage, next_memory = conversation.run(data,prepared,session,plan_id,models.analyze,check_permissions,dispatch=snapshot.dispatch)
             for action in result['actions']:
-                action.update(execution_available=interfaces.supports(action),
-                              execution_status='not_started', runtime_mode=interfaces.MODE)
+                automatic=interfaces.supports(action) and action.get('approval','auto')=='auto'
+                action.update(execution_available=automatic, runtime_mode=interfaces.MODE)
+                if automatic:action['execution_status']='not_started'
             result.update(runtime_mode=interfaces.MODE,
                           analysis_provider=(usage or {}).get('provider',request['provider']),
                           execution_available=any(r['execution_available'] for r in result['actions']))
