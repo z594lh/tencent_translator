@@ -40,6 +40,7 @@ TASKS = {t.id: t for t in (
     _task('inbound_recent', 'inbound', '近期入库同步', '按店铺更新新增、变动、上次失败的计划及未结束货件', '--30min'),
     _task('inbound_full', 'inbound', '完整入库同步', '含近期同步范围，另核对未分仓计划及装箱信息，跳过未变动的已结束货件', '--6h'),
     _task('finances', 'finances', '财务明细同步', '最近30天；本版仅定时执行', manual=False),
+    _task('shop_finance', 'shop_finance', '店铺财务与结算', '逐店读取亚马逊收支、余额与结算报告，仅更新独立财务账本', manual=False),
     _task('product_fees', 'product_fees', '产品费用同步', '全部启用店铺，按原脚本同步'),
     _task('selling_prices', 'selling_prices', '成交价报价与促销同步', '全部启用店铺；只读亚马逊报价与活动，完整成功后发布本地快照，不修改商品或促销'),
     _task('ads_create', 'ads_create', '创建广告报告', '全部启用店铺，昨日；不强制重建'),

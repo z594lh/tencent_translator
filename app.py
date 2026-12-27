@@ -26,6 +26,7 @@ from blueprints.ai_chat import ai_chat_bp
 from blueprints.ai_platform import ai_platform_bp
 from blueprints.daily_reports import daily_reports_bp
 from blueprints.amazon.finances import amazon_finances_bp
+from blueprints.amazon.shop_finance import shop_finance_bp
 from blueprints.amazon.advertising import advertising_bp
 from blueprints.amazon.advertising_manage import advertising_manage_bp
 from blueprints.shops import shops_bp
@@ -133,6 +134,7 @@ BLUEPRINTS = (
     ai_platform_bp,
     daily_reports_bp,
     amazon_finances_bp,
+    shop_finance_bp,
     advertising_bp,
     advertising_manage_bp,
     shops_bp,
