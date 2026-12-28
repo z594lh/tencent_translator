@@ -292,10 +292,11 @@ def get_bsr_asin_list():
                   AND l.asin IS NOT NULL AND TRIM(l.asin) != ''
                   -- 有库存
                   AND EXISTS (
-                      SELECT 1 FROM amazon_inventory inv
+                      SELECT 1 FROM v_inventory_current inv
                       WHERE inv.shop_id = l.shop_id
-                        AND inv.seller_sku = l.sku COLLATE utf8mb4_unicode_ci
-                        AND inv.fulfillable_quantity > 0
+                        AND BINARY inv.seller_sku = BINARY l.sku
+                        AND BINARY inv.marketplace_id = BINARY l.marketplace_id AND BINARY inv.asin = BINARY l.asin
+                        AND inv.missing_since IS NULL AND inv.fulfillable_quantity > 0
                   )
                   -- 7天内有销量（取该 SKU 最新报表日期的 sales_7d）
                   AND EXISTS (

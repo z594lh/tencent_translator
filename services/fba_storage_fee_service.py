@@ -131,7 +131,7 @@ def project_monthly_rows(cursor, shop_id, rows):
     SKU只从同店库存或既有仓储费映射，未唯一映射保留FNSKU，不跨店猜测。
     """
     grouped = aggregate_monthly_rows(rows)
-    cursor.execute('SELECT fn_sku AS fnsku,seller_sku FROM amazon_inventory WHERE shop_id=%s', (shop_id,))
+    cursor.execute('SELECT fn_sku AS fnsku,seller_sku FROM v_inventory_current WHERE shop_id=%s', (shop_id,))
     identities = list(cursor.fetchall())
     cursor.execute('SELECT fnsku,seller_sku,fulfillment_center,month_of_charge,country_code,currency FROM amazon_fba_storage_fees WHERE shop_id=%s FOR UPDATE', (shop_id,))
     existing = list(cursor.fetchall())
@@ -317,7 +317,7 @@ def _load_fnsku_sku_map(shop_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("SELECT fn_sku, seller_sku FROM amazon_inventory "
+            c.execute("SELECT fn_sku, seller_sku FROM v_inventory_current "
                       "WHERE shop_id=%s AND fn_sku IS NOT NULL AND fn_sku != ''", (shop_id,))
             for r in c.fetchall():
                 mapping[r["fn_sku"]] = r["seller_sku"]

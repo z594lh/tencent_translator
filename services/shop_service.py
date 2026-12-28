@@ -104,6 +104,8 @@ def get_sp_api_client(shop_id: int, marketplace_id: str = None, region: str = No
         seller_id=shop["seller_id"],
         proxies=creds["proxies"],
     )
+    # 同步任务需核对客户端实际使用的凭证组，避免换绑期间写入另一账户的数据。
+    client.credential_group_id = shop["credential_group_id"]
     # 只为已认证的Listing网页请求启用操作留痕，其他业务及定时读取保持原样。
     from services.listing_history_service import instrument
     return instrument(client, shop)

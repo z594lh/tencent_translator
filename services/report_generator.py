@@ -36,6 +36,7 @@ from services.profit_calculator import (
 )
 from services.notification_dispatcher import fire
 
+from services.inventory import turnover
 from services import selling_prices
 from services.business_reports import calendar, checks
 from services.amazon_finance.orders.fees import fee_quote
@@ -501,8 +502,8 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                     products = _shop_products(cursor,sid,sku_filter)
 
                     # ---- 2. 库存 ----
-                    cursor.execute("SELECT seller_sku, fulfillable_quantity FROM amazon_inventory WHERE shop_id = %s", (sid,))
-                    inventory_map = {r['seller_sku']: int(r['fulfillable_quantity'] or 0) for r in cursor.fetchall()}
+                    cursor.execute("SELECT seller_sku, asin, fulfillable_quantity FROM v_inventory_current WHERE shop_id = %s", (sid,))
+                    inventory_map = {(r['seller_sku'],r['asin']): int(r['fulfillable_quantity'] or 0) for r in cursor.fetchall()}
 
                     # ---- 3. 统一当前普通买家基础价与活动暂估价；未知保留NULL ----
                     account = price_repository.scope(cursor, sid)
@@ -678,7 +679,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                         def pval(w, k): return d(p[k + w])
 
                         vals = (
-                            sid, sku, asin, pname, str(data_end), inventory_map.get(sku, 0),
+                            sid, sku, asin, pname, str(data_end), inventory_map.get((sku,asin), 0),
                             float(d(p['a1'])), float(d(p['a3'])), float(d(p['a7'])), float(d(p['a14'])), float(d(p['a30'])),
                             s['s1'], s['s3'], s['s7'], s['s14'], s['s30'],
                             int(a['pur1'] or 0), int(a['pur3'] or 0), int(a['pur7'] or 0), int(a['pur14'] or 0), int(a['pur30'] or 0),
@@ -728,207 +729,29 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
 
 # ==================== 3. 库存周转生成 ====================
 
-def generate_inventory_turnover(shop_id=None):
-    """
-    生成库存周转数据
-
-    简介: 基于当前 FBA 库存 + 近 7 天销售速度，计算每个 SKU 的周转天数、状态和建议补货量。
-    周转天数不足45天时通过企业微信发送预警通知。
-
-    详细:
-      - 数据源: amazon_inventory（库存）+ amazon_orders（销售速度）
-      - 周转天数 = 当前库存 / (近7天销量 / 7)
-      - 状态: normal / slow 滞销 / out_of_stock 缺货 / warning 预警
-      - 幂等: ON DUPLICATE KEY UPDATE
-    """
-    report_type = 'inventory_turnover'
-    period = datetime.now().strftime('%Y-%m-%d')
-
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            if shop_id is not None:
-                cursor.execute("SELECT id FROM amazon_shops WHERE id = %s AND status = 1", (shop_id,))
-            else:
-                cursor.execute("SELECT id FROM amazon_shops WHERE status = 1")
-            shops = [r['id'] for r in cursor.fetchall()]
-
-        exchange_rate = None
-        total_affected = 0
-
-        for sid in shops:
-            log_id = _log_generation_start(report_type, period, sid)
-            try:
-                with conn.cursor() as cursor:
-                    if exchange_rate is None:
-                        exchange_rate = get_exchange_rate(cursor)
-
-                    # 1. 获取当前库存（product_name 优先取 products 表）
-                    cursor.execute("""
-                        SELECT
-                            ai.seller_sku AS sku,
-                            ai.asin,
-                            COALESCE(p.product_name, ai.product_name, '') AS product_name,
-                            ai.fulfillable_quantity AS current_stock,
-                            ai.inbound_working_quantity,
-                            ai.inbound_shipped_quantity,
-                            ai.inbound_receiving_quantity
-                        FROM amazon_inventory ai
-                        LEFT JOIN products p ON p.seller_sku = ai.seller_sku AND p.status = 1
-                        WHERE ai.shop_id = %s
-                    """, (sid,))
-                    inv_rows = cursor.fetchall()
-
-                    # 2. 近30天销售速度
-                    cursor.execute("""
-                        SELECT
-                            oi.seller_sku AS sku,
-                            SUM(oi.quantity_shipped) AS sales_30d,
-                            MAX(DATE(o.purchase_date)) AS last_sale_date,
-                            COUNT(DISTINCT DATE(o.purchase_date)) AS sale_days
-                        FROM amazon_orders o
-                        JOIN amazon_order_items oi
-                            ON o.amazon_order_id = oi.amazon_order_id AND o.shop_id = oi.shop_id
-                        WHERE o.shop_id = %s
-                          AND o.purchase_date >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
-                          AND o.order_status NOT IN ('Canceled', 'PendingAvailability')
-                        GROUP BY oi.seller_sku
-                    """, (sid,))
-                    sales_map = {}
-                    for r in cursor.fetchall():
-                        sales_map[r['sku']] = r
-
-                    # 3. 近7天销量
-                    cursor.execute("""
-                        SELECT
-                            oi.seller_sku AS sku,
-                            SUM(oi.quantity_shipped) AS sales_7d
-                        FROM amazon_orders o
-                        JOIN amazon_order_items oi
-                            ON o.amazon_order_id = oi.amazon_order_id AND o.shop_id = oi.shop_id
-                        WHERE o.shop_id = %s
-                          AND o.purchase_date >= DATE_SUB(CURDATE(), INTERVAL 7 DAY)
-                          AND o.order_status NOT IN ('Canceled', 'PendingAvailability')
-                        GROUP BY oi.seller_sku
-                    """, (sid,))
-                    sales_7d_map = {r['sku']: r['sales_7d'] for r in cursor.fetchall()}
-
-                    alert_warnings = []
-
-                    for inv in inv_rows:
-                        sku = inv['sku']
-                        asin = inv['asin'] or ''
-                        product_name = inv['product_name'] or ''
-                        current_stock = int(inv['current_stock'] or 0)
-                        inbound_qty = (
-                            int(inv['inbound_working_quantity'] or 0) +
-                            int(inv['inbound_shipped_quantity'] or 0) +
-                            int(inv['inbound_receiving_quantity'] or 0)
-                        )
-                        total_available = current_stock + inbound_qty
-
-                        sales_30d = int(sales_map.get(sku, {}).get('sales_30d') or 0)
-                        sales_7d = int(sales_7d_map.get(sku, 0) or 0)
-                        avg_daily_sales = Decimal(str(sales_7d)) / Decimal('7') if sales_7d > 0 else Decimal('0')
-
-                        last_sale_date = sales_map.get(sku, {}).get('last_sale_date')
-                        if last_sale_date:
-                            if isinstance(last_sale_date, str):
-                                last_sale_date = datetime.strptime(last_sale_date, '%Y-%m-%d').date()
-                            days_without_sale = (datetime.now().date() - last_sale_date).days
-                        else:
-                            days_without_sale = 999
-
-                        if avg_daily_sales > 0:
-                            turnover_days = int((Decimal(str(current_stock)) / avg_daily_sales).to_integral_value(rounding=ROUND_HALF_UP))
-                            turnover_days_available = int((Decimal(str(total_available)) / avg_daily_sales).to_integral_value(rounding=ROUND_HALF_UP))
-                        else:
-                            turnover_days = 9999
-                            turnover_days_available = 9999
-
-                        # 预警判断: 可售+在途 周转不足45天才通知（已补货但未到货的 SKU 不再重复预警）
-                        if turnover_days_available < 45 and total_available > 0:
-                            alert_warnings.append({
-                                'sku': sku,
-                                'product_name': product_name or sku,
-                                'turnover_days': turnover_days_available,
-                                'sales_7d': sales_7d,
-                                'current_stock': current_stock,
-                                'inbound_qty': inbound_qty,
-                                'total_available': total_available,
-                            })
-
-                        # 状态判断
-                        if current_stock == 0 and days_without_sale >= 30:
-                            stock_status = 'out_of_stock'
-                        elif turnover_days > 90 or days_without_sale >= 30:
-                            stock_status = 'slow'
-                        elif turnover_days < 40 and current_stock > 0:
-                            stock_status = 'warning'
-                        else:
-                            stock_status = 'normal'
-
-                        # 建议补货 = max(0, 日均销量 * 60 - 总可用)
-                        suggested = max(0, int((avg_daily_sales * Decimal('60') - Decimal(str(total_available))).to_integral_value(rounding=ROUND_HALF_UP)))
-
-                        # 单位成本（统一入口，2026-05-26 重构）
-                        unit_costs = get_unit_costs(cursor, sku, exchange_rate, shop_id=sid)
-                        unit_cost = unit_costs.purchase_cost_usd + unit_costs.headway_cost_usd
-
-                        inventory_value = unit_cost * Decimal(str(current_stock))
-
-                        cursor.execute("""
-                            INSERT INTO inventory_turnover (
-                                shop_id, sku, asin, product_name,
-                                current_stock, inbound_qty, total_available,
-                                avg_daily_sales, sales_7d, sales_30d, turnover_days,
-                                stock_status, last_sale_date, days_without_sale, suggested_replenish,
-                                unit_cost, inventory_value
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON DUPLICATE KEY UPDATE
-                                asin = VALUES(asin),
-                                product_name = VALUES(product_name),
-                                current_stock = VALUES(current_stock),
-                                inbound_qty = VALUES(inbound_qty),
-                                total_available = VALUES(total_available),
-                                avg_daily_sales = VALUES(avg_daily_sales),
-                                sales_7d = VALUES(sales_7d),
-                                sales_30d = VALUES(sales_30d),
-                                turnover_days = VALUES(turnover_days),
-                                stock_status = VALUES(stock_status),
-                                last_sale_date = VALUES(last_sale_date),
-                                days_without_sale = VALUES(days_without_sale),
-                                suggested_replenish = VALUES(suggested_replenish),
-                                unit_cost = VALUES(unit_cost),
-                                inventory_value = VALUES(inventory_value),
-                                updated_at = NOW()
-                        """, (
-                            sid, sku, asin, product_name,
-                            current_stock, inbound_qty, total_available,
-                            float(avg_daily_sales), sales_7d, sales_30d, turnover_days,
-                            stock_status, last_sale_date, days_without_sale, suggested,
-                            float(unit_cost), float(inventory_value)
-                        ))
-                        total_affected += 1
-
-                if alert_warnings:
-                    fire('inventory_turnover_warning',
-                         shop_id=sid,
-                         period=period,
-                         warnings=alert_warnings)
-
-                conn.commit()
-                if log_id:
-                    _log_generation_end(log_id, 'success', total_affected)
-            except Exception as e:
-                conn.rollback()
-                if log_id:
-                    _log_generation_end(log_id, 'failed', 0, str(e)[:500])
-                raise
-
-        return {"status": "success", "affected_rows": total_affected, "shops_processed": len(shops)}
-    finally:
-        conn.close()
+def generate_inventory_turnover(shop_id=None, *, notify=True):
+    """报表与库存工作台使用同一套库存风险计算。各店事务独立，通知只在提交后发送。"""
+    with get_db_connection() as conn, conn.cursor() as cur:
+        shops = _get_active_shops(cur, shop_id)
+    total, failed = 0, []
+    for sid in shops:
+        period = datetime.now().strftime('%Y-%m-%d')
+        log_id = _log_generation_start('inventory_turnover', period, sid)
+        try:
+            count, warnings = turnover.rebuild(sid)
+        except Exception as exc:
+            if log_id:
+                _log_generation_end(log_id, 'failed', 0, str(exc)[:500])
+            failed.append(str(sid))
+            continue
+        total += count
+        if log_id:
+            _log_generation_end(log_id, 'success', count)
+        if notify and warnings:
+            fire('inventory_turnover_warning', shop_id=sid, period=str(warnings[0]['sales_end']), warnings=warnings)
+    if failed:
+        raise RuntimeError('以下店铺库存周转未更新，请检查生成日志：'+','.join(failed))
+    return {"status":"success", "affected_rows":total, "shops_processed":len(shops)}
 
 
 # ==================== 4. 广告效果报表生成（新数据源: amazon_ads_raw_reports）====================

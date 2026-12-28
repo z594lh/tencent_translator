@@ -892,15 +892,16 @@ def list_inventory_turnover():
             where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
 
             with conn.cursor() as cursor:
-                cursor.execute(f"SELECT COUNT(*) AS total FROM inventory_turnover {where_sql}", params)
-                total = cursor.fetchone()['total']
+                cursor.execute(f"SELECT stock_status,turnover_days,COUNT(*) AS n FROM v_inventory_turnover {where_sql} GROUP BY stock_status,turnover_days", params)
+                distribution = cursor.fetchall()
+                total = sum(r['n'] for r in distribution)
 
             offset = (page - 1) * page_size
             with conn.cursor() as cursor:
                 sql = f"""
-                    SELECT * FROM inventory_turnover
+                    SELECT * FROM v_inventory_turnover
                     {where_sql}
-                    ORDER BY sales_30d DESC, turnover_days ASC
+                    ORDER BY sales_30d DESC, turnover_days ASC, shop_id, sku
                     LIMIT %s OFFSET %s
                 """
                 cursor.execute(sql, params + [page_size, offset])
@@ -911,6 +912,7 @@ def list_inventory_turnover():
                 "data": {
                     "list": _to_json_serializable(rows),
                     "total": total,
+                    "distribution": list(distribution),
                     "page": page,
                     "page_size": page_size,
                 }
@@ -947,7 +949,7 @@ def inventory_turnover_by_status():
             where_sql = "WHERE " + " AND ".join(where_clauses)
 
             with conn.cursor() as cursor:
-                cursor.execute(f"SELECT COUNT(*) AS total FROM inventory_turnover {where_sql}", params)
+                cursor.execute(f"SELECT COUNT(*) AS total FROM v_inventory_turnover {where_sql}", params)
                 total = cursor.fetchone()['total']
 
             offset = (page - 1) * page_size
@@ -955,9 +957,9 @@ def inventory_turnover_by_status():
                 cursor.execute(f"""
                     SELECT sku, asin, product_name, current_stock, turnover_days,
                            last_sale_date, days_without_sale
-                    FROM inventory_turnover
+                    FROM v_inventory_turnover
                     {where_sql}
-                    ORDER BY turnover_days DESC
+                    ORDER BY turnover_days DESC, shop_id, sku
                     LIMIT %s OFFSET %s
                 """, params + [page_size, offset])
                 rows = cursor.fetchall()
@@ -1001,8 +1003,10 @@ def inventory_turnover_stats():
                         stock_status,
                         COUNT(*) AS count,
                         SUM(current_stock) AS total_stock,
-                        SUM(inventory_value) AS total_value
-                    FROM inventory_turnover
+                        CASE WHEN SUM(current_stock)=0 THEN 0
+                             ELSE SUM(CASE WHEN cost_complete=1 AND current_stock>0 THEN inventory_value END) END AS total_value,
+                        SUM(CASE WHEN cost_complete=0 AND current_stock>0 THEN 1 ELSE 0 END) AS unpriced
+                    FROM v_inventory_turnover
                     {where_sql}
                     GROUP BY stock_status
                 """, params)
@@ -1013,14 +1017,21 @@ def inventory_turnover_stats():
                         COUNT(*) AS total_sku,
                         SUM(current_stock) AS total_stock,
                         SUM(inbound_qty) AS total_inbound,
-                        SUM(inventory_value) AS total_inventory_value,
+                        CASE WHEN SUM(current_stock)=0 THEN 0
+                             ELSE SUM(CASE WHEN cost_complete=1 AND current_stock>0 THEN inventory_value END) END AS total_inventory_value,
+                        SUM(CASE WHEN cost_complete=0 AND current_stock>0 THEN 1 ELSE 0 END) AS unpriced,
+                        SUM(CASE WHEN stock_status = 'normal' THEN 1 ELSE 0 END) AS normal_count,
+                        SUM(CASE WHEN stock_status = 'exception' THEN 1 ELSE 0 END) AS exception_count,
                         SUM(CASE WHEN stock_status = 'out_of_stock' THEN 1 ELSE 0 END) AS out_of_stock_count,
                         SUM(CASE WHEN stock_status = 'slow' THEN 1 ELSE 0 END) AS slow_count,
                         SUM(CASE WHEN stock_status = 'warning' THEN 1 ELSE 0 END) AS warning_count
-                    FROM inventory_turnover
+                    FROM v_inventory_turnover
                     {where_sql}
                 """, params)
                 overall = cursor.fetchone()
+                cursor.execute("SELECT COUNT(*) AS n FROM v_inventory_classified WHERE missing_since IS NOT NULL AND catalog_state<>'history'"
+                               + (" AND shop_id=%s" if shop_id is not None else ""), params)
+                overall['missing_count'] = cursor.fetchone()['n']
 
             return jsonify({
                 "status": "success",
@@ -1047,19 +1058,14 @@ def trigger_inventory_turnover():
     请求体 (JSON):
         shop_id (可选) 指定店铺
     """
-    try:
-        data = request.get_json() or {}
-        shop_id = data.get('shop_id')
-        result = generate_inventory_turnover(shop_id)
-        return jsonify({"status": "success", "message": "生成完成", "data": result})
-    except Exception as e:
-        print(f"[trigger_inventory_turnover] error: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return _rebuild_turnover(allow_all=True)
 
 
 @reports_bp.route('/reports/inventory-turnover/batch-update-status', methods=['POST'])
 @login_required
 @permission_required('reports:edit')
+@permission_required('reports:generate')
+@resource_guard('reporting')
 def batch_update_inventory_status():
     """
     批量更新库存状态
@@ -1069,41 +1075,27 @@ def batch_update_inventory_status():
     请求体 (JSON):
         shop_id (必填) 店铺ID
     """
-    try:
-        data = request.get_json() or {}
-        shop_id = data.get('shop_id')
-        if shop_id is None:
-            return jsonify({"status": "error", "message": "缺少 shop_id"}), 400
+    return _rebuild_turnover(allow_all=False)
 
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    UPDATE inventory_turnover
-                    SET stock_status = CASE
-                        WHEN current_stock = 0 AND days_without_sale >= 30 THEN 'out_of_stock'
-                        WHEN turnover_days > 90 OR days_without_sale >= 30 THEN 'slow'
-                        WHEN turnover_days <= 7 AND current_stock > 0 THEN 'warning'
-                        ELSE 'normal'
-                    END,
-                    suggested_replenish = GREATEST(0, ROUND(avg_daily_sales * 60 - total_available))
-                    WHERE shop_id = %s
-                """, (shop_id,))
-                affected = cursor.rowcount
-            conn.commit()
-            return jsonify({
-                "status": "success",
-                "message": "状态更新完成",
-                "data": {"affected_rows": affected},
-            })
-        except Exception as e:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+
+def _rebuild_turnover(*, allow_all):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(status='error', message='请提交店铺参数'), 400
+    sid = data.get('shop_id')
+    if sid is None and not allow_all:
+        return jsonify(status='error', message='缺少 shop_id'), 400
+    if sid is not None:
+        if not str(sid).isascii() or not str(sid).isdigit() or len(str(sid)) > 10 or int(sid) <= 0:
+            return jsonify(status='error', message='店铺编号无效'), 400
+        sid = int(sid)
+    try:
+        # 网页重算仅更新数据。预警由定时任务发送，避免反复刷新时重复通知。
+        result = generate_inventory_turnover(sid, notify=False)
+        return jsonify(status='success', message='生成完成', data=result)
     except Exception as e:
-        print(f"[batch_update_inventory_status] error: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"[trigger_inventory_turnover] error: {e}")
+        return jsonify(status='error', message='周转报表生成异常，请核对各店铺生成记录'), 500
 
 
 # ============================================================
@@ -1402,7 +1394,7 @@ def sku_sales_trend():
                     rows = cursor.fetchall()
                     stock = 0
                     cursor.execute(
-                        "SELECT SUM(fulfillable_quantity) AS total FROM amazon_inventory WHERE seller_sku = %s",
+                        "SELECT SUM(fulfillable_quantity) AS total FROM v_inventory_current WHERE seller_sku = %s",
                         (sku,))
                     inv = cursor.fetchone()
                     if inv and inv['total']:
@@ -1420,7 +1412,7 @@ def sku_sales_trend():
                     rows = cursor.fetchall()
                     stock = 0
                     cursor.execute(
-                        "SELECT fulfillable_quantity FROM amazon_inventory WHERE shop_id = %s AND seller_sku = %s LIMIT 1",
+                        "SELECT fulfillable_quantity FROM v_inventory_current WHERE shop_id = %s AND seller_sku = %s LIMIT 1",
                         (shop_id, sku))
                     inv = cursor.fetchone()
                     if inv:

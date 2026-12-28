@@ -141,8 +141,10 @@ def read(cur, shop_id, asin, start, end, *, sections=SECTIONS):
         data['report_sources'] = ads_report_provenance.read_sources(cur, shop, start, end)
     if 'inventory' in sections:
         data['inventory'] = rows(cur, f'''SELECT seller_sku,asin,fulfillable_quantity,inbound_working_quantity,
-            inbound_shipped_quantity,inbound_receiving_quantity,sync_time FROM amazon_inventory
-            WHERE shop_id=%s AND marketplace_id=%s AND BINARY seller_sku IN ({marks})''', (shop_id, US, *skus), 1000)
+            inbound_shipped_quantity,inbound_receiving_quantity,reserved_total,unfulfillable_total,
+            researching_total,total_quantity,catalog_state,listing_issue,sync_time,missing_since FROM v_inventory_classified
+            WHERE shop_id=%s AND marketplace_id=%s AND missing_since IS NULL AND catalog_state<>'history'
+            AND BINARY asin=%s AND BINARY seller_sku IN ({marks})''', (shop_id, US, asin, *skus), 1000)
     if 'pricing' in sections:
         data['offers'] = rows(cur, f'''SELECT sku,currency,audience,our_price,discounted_price,start_at,end_at,updated_at
             FROM amazon_listing_offers WHERE shop_id=%s AND marketplace_id=%s AND {sku_sql}''',

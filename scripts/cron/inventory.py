@@ -13,7 +13,8 @@ import services.notification_handlers
 
 
 def run():
-    from blueprints.amazon.inventory import _sync_inventory
+    from services.inventory.sync import sync
+    failed = False
     shops = get_all_active_shops()
     if not shops:
         print(f"[{_now_str()}] [Cron] 没有启用的店铺，跳过库存同步")
@@ -23,11 +24,15 @@ def run():
     for shop in shops:
         shop_name = shop.get('shop_name', f"shop_{shop['id']}")
         try:
-            result = _sync_inventory(shop_id=shop['id'])
+            result = sync(shop_id=shop['id'])
             print(f"[{_now_str()}] [Cron] 店铺[{shop_name}] 库存同步完成: {result}")
+            if result["missing_count"]:
+                print(f"[Cron] 有 {result['missing_count']} 个当前或异常 SKU 未返回，需核对")
         except Exception as e:
+            failed = True
             print(f"[{_now_str()}] [Cron] 店铺[{shop_name}] 库存同步异常: {e}")
+    return int(failed)
 
 
 if __name__ == '__main__':
-    run()
+    sys.exit(run())
