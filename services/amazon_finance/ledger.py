@@ -7,7 +7,7 @@ from .accounts import utc
 from .daily import invalidate
 from .orders.items import replace_items
 from .orders.fees import refresh_rates
-from .orders.repository import schedule
+from services.business_reports.changes import changed_orders
 
 CASH = {'Transfer','DebtRecovery','AdhocDisbursement'}
 INCOME_TYPES = {'Shipment','Refund','ProductAdsPayment','RemovalShipment','Retrocharge',
@@ -160,7 +160,7 @@ def store(cur, account, transactions, origin, *, offline=False, rate_skus=None):
             else:
                 rate_skus.update(skus)
             affected.update(e[10] for e,_ in records.values() if e[6] in ('Shipment','Refund') and e[10])
-            schedule(cur,account,affected)
+            changed_orders(cur,account,affected)
     return received,skipped
 
 

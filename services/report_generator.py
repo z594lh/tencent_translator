@@ -6,17 +6,17 @@
 数据来源:
   - 商品收入：services.selling_prices 统一解析实际商品净额与待成交暂估价
   - 费用及内部成本：原财务明细、费用缓存与 profit_calculator
-  - 广告费:                amazon_ad_spend
+  - 广告费:                amazon_ads_raw_reports
   - 退款:                  统一财务账本已释放退款，按原购买日及商品归属
 
 生成策略:
   - 幂等: INSERT ... ON DUPLICATE KEY UPDATE
   - 事务: 单店铺单周期一个事务
   - 日志: report_generation_log 记录每次耗时和结果
-  - 时区: 所有 report_date 使用 PDT 时间（UTC-7），与 Amazon 统一
+  - 时区: 美国站经营日使用 America/Los_Angeles，原始订单保留固定偏移
 
 模块入口:
-  - generate_yesterday_reports() — Cron 每天凌晨 2 点调用（此时 PDT 前一天数据已完整）
+  - generate_yesterday_reports() — 手动重算最近十个已结束的站点日
   - generate_business_daily/weekly/monthly — 手动生成经营报表
   - generate_sku_profit — 手动生成 SKU 利润表
   - generate_inventory_turnover — 生成库存周转
@@ -37,6 +37,7 @@ from services.profit_calculator import (
 from services.notification_dispatcher import fire
 
 from services import selling_prices
+from services.business_reports import calendar, checks
 from services.amazon_finance.orders.fees import fee_quote
 from services.selling_prices import repository as price_repository
 
@@ -97,6 +98,16 @@ def _get_active_shops(cursor, shop_id=None):
     return [r['id'] for r in cursor.fetchall()]
 
 
+def _shop_products(cursor, sid, sku=None):
+    # 全局商品字典只补本店在售及历史 Listing，避免把其他店的无销量商品写入本店。
+    cursor.execute("""SELECT p.asin,p.seller_sku AS sku,p.product_name FROM products p
+        WHERE p.status=1 AND p.asin IS NOT NULL AND p.asin<>''
+        AND EXISTS (SELECT 1 FROM amazon_listings l WHERE l.shop_id=%s
+            AND l.marketplace_id='ATVPDKIKX0DER' AND BINARY l.sku=p.seller_sku AND BINARY l.asin=p.asin)
+        AND (%s IS NULL OR p.seller_sku=%s)""",(sid,sku,sku))
+    return list(cursor.fetchall())
+
+
 def _estimated_selling_fees(cursor, sid, sku, quantity, sales):
     """统一原有未结算FBA/佣金估算，不改变费率优先级或成本公式。"""
     if not quantity:
@@ -114,26 +125,29 @@ def _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced):
     quantities = dict(priced['financial_qty'])
     fba = sum((r['fba'] for r in priced['fees'].values()), Decimal(0))
     commission = sum((r['commission'] for r in priced['fees'].values()), Decimal(0))
+    priced['estimated_fees'] = {}
     for sku, row in priced['unfinished'].items():
         quantities[sku] = quantities.get(sku, 0) + row['qty']
         extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, row['fee_estimate_qty'], row['sales'])
+        priced['estimated_fees'][sku] = (extra_fba,extra_commission)
         fba += extra_fba
         commission += extra_commission
     product_cost = Decimal(0)
     headway = Decimal(0)
     for sku, quantity in quantities.items():
         costs = get_unit_costs(cursor, sku, exchange_rate, shop_id=sid)
-        product_cost += costs.purchase_cost_usd * quantity
-        headway += costs.headway_cost_usd * quantity
+        product_cost += (costs.purchase_cost_usd * quantity).quantize(Decimal('0.01'))
+        headway += (costs.headway_cost_usd * quantity).quantize(Decimal('0.01'))
     cursor.execute("""SELECT COALESCE(SUM(cost),0) AS ad_sum FROM amazon_ads_raw_reports
         WHERE shop_id=%s AND report_date=%s AND report_type='spCampaigns'""", (sid, report_date))
-    ads = Decimal(str(cursor.fetchone()['ad_sum'] or 0))
+    ads = Decimal(str(cursor.fetchone()['ad_sum'] or 0)).quantize(Decimal('0.01'))
     has_finance = bool(priced['financial_qty'])
     refund = sum(priced['refunds'].values(),Decimal(0))
     total_cost = product_cost + headway + fba + commission + ads + refund
     profit = sales - total_cost
-    status = ('partial' if priced['unfinished'] else 'settled') if has_finance else 'estimated'
-    if priced['pricing_warnings']['missing_prices'] or priced['refunds'].get(None):
+    status = ('partial' if priced['unfinished'] else 'settled') if has_finance or not priced['unfinished'] else 'estimated'
+    priced['ads_ready'] = checks.ad_coverage(cursor, sid, report_date)
+    if priced['pricing_warnings']['missing_prices'] or priced['refunds'].get(None) or not priced['ads_ready']:
         status = 'partial'
     return {'total_sales':sales, 'order_count':priced['order_count'], 'sku_count':len(quantities),
             'total_product_cost':product_cost, 'total_headway':headway, 'total_fba_fees':fba,
@@ -196,12 +210,32 @@ def generate_sku_profit(report_date, shop_id=None):
     return _generate_order_reports(report_date, shop_id, business=False)
 
 
+def write_order_day(conn, cursor, sid, report_date):
+    """单店单日核算，不提交。常规任务与停写期间离线重建共用。"""
+    priced = selling_prices.day_data(sid, report_date, connection=conn)
+    counts = {}
+    rate = get_exchange_rate(cursor)
+    daily = _generate_priced_daily(cursor, sid, report_date, rate, priced)
+    if priced['order_count'] or daily['ad_cost']:
+        _upsert_daily_report(cursor, sid, report_date, daily)
+    else:
+        cursor.execute("""DELETE FROM report_business
+            WHERE shop_id=%s AND report_type='daily' AND report_date=%s""", (sid, report_date))
+    counts['business_daily'] = cursor.rowcount
+    checks.save(cursor, report_date, priced, daily)
+    counts['sku_profit'] = _write_sku_profit(cursor, sid, report_date, rate, priced)
+    checks.validate_skus(cursor,sid,report_date,daily,priced['refunds'].get(None,0))
+    return counts, priced['pricing_warnings']
+
+
 def _generate_order_reports(report_date, shop_id, *, business):
+    if calendar.as_day(report_date)>calendar.closed_day():
+        raise ValueError('美国站该业务日尚未结束')
     conn = get_db_connection()
     lock = 'report_business_'+str(report_date)
     warnings = {}
     failed_shops = []
-    affected = 0
+    affected = sku_affected = 0
     try:
         with conn.cursor() as cursor:
             # 例行日报、手动任务和财务修正共用日期锁，防止旧快照后写。
@@ -213,25 +247,13 @@ def _generate_order_reports(report_date, shop_id, *, business):
         for sid in shops:
             logs = {}
             try:
-                if business:
-                    logs['business_daily'] = _log_generation_start('business_daily', report_date, sid)
+                logs['business_daily'] = _log_generation_start('business_daily', report_date, sid)
                 logs['sku_profit'] = _log_generation_start('sku_profit', report_date, sid)
-                counts = {}
                 with conn.cursor() as cursor:
-                    priced = selling_prices.day_data(sid, report_date, connection=conn)
-                    warnings[sid] = priced['pricing_warnings']
-                    rate = get_exchange_rate(cursor)
-                    if business:
-                        if priced['order_count']:
-                            daily = _generate_priced_daily(cursor, sid, report_date, rate, priced)
-                            _upsert_daily_report(cursor, sid, report_date, daily)
-                        else:
-                            cursor.execute("""DELETE FROM report_business
-                                WHERE shop_id=%s AND report_type='daily' AND report_date=%s""", (sid, report_date))
-                        counts['business_daily'] = cursor.rowcount
-                    counts['sku_profit'] = _write_sku_profit(cursor, sid, report_date, rate, priced)
+                    counts, warnings[sid] = write_order_day(conn, cursor, sid, report_date)
                 conn.commit()
                 affected += counts['business_daily' if business else 'sku_profit']
+                sku_affected += counts['sku_profit']
             except Exception as exc:
                 conn.rollback()
                 for log_id in logs.values():
@@ -248,7 +270,7 @@ def _generate_order_reports(report_date, shop_id, *, business):
         if failed_shops:
             raise RuntimeError('部分店铺报表生成失败，详见报表日志 '+', '.join(failed_shops))
         return {"status": "success" if warnings else "skipped", "affected_rows": affected,
-                "shops_processed": len(warnings), "pricing_warnings": warnings}
+                "shops_processed": len(warnings), "pricing_warnings": warnings, "sku_rows": sku_affected}
     finally:
         try:
             with conn.cursor() as cursor:
@@ -266,8 +288,7 @@ def _write_sku_profit(cursor, sid, report_date, exchange_rate, priced):
     unsettled_sales_map = priced['unfinished']
 
     # 产品档案为全局表，订单归属以本店实际商品为准。
-    cursor.execute("SELECT asin, seller_sku AS sku, product_name FROM products WHERE status=1 AND asin IS NOT NULL AND asin != ''")
-    all_products = list(cursor.fetchall())
+    all_products = _shop_products(cursor,sid)
     known = {r['sku']:r for r in all_products}
     if len(known) != len(all_products):
         raise selling_prices.PriceUnavailable('duplicate_report_product_sku')
@@ -311,6 +332,15 @@ def _write_sku_profit(cursor, sid, report_date, exchange_rate, priced):
             'ad_orders': int(r['ad_orders'] or 0),
         }
 
+    # 已取消且商品已下架的历史行也要撤下，防止残留利润。
+    keep = tuple(k for k,v in by_asin.items() if k and v['sku'])
+    if keep:
+        cursor.execute('DELETE FROM sku_profit WHERE shop_id=%s AND report_date=%s AND asin NOT IN %s',
+                       (sid,report_date,keep))
+    elif priced['order_count']:
+        raise ValueError('存在订单但未匹配商品')
+    else:
+        cursor.execute('DELETE FROM sku_profit WHERE shop_id=%s AND report_date=%s',(sid,report_date))
     for prod in by_asin.values():
         asin = prod['asin'] or ''
         sku = prod['sku'] or ''
@@ -349,7 +379,7 @@ def _write_sku_profit(cursor, sid, report_date, exchange_rate, priced):
         fin_fba = Decimal(str(sku_fees.get(sku, {}).get('fba', 0)))
         fin_comm = Decimal(str(sku_fees.get(sku, {}).get('commission', 0)))
         if unsettled_qty > 0:
-            extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, unsettled['fee_estimate_qty'], unsettled_sales_amount)
+            extra_fba, extra_commission = priced['estimated_fees'][sku]
             fba_fees = fin_fba + extra_fba
             platform_fees = fin_comm + extra_commission
         else:
@@ -421,7 +451,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
           售价/促销价、多窗口利润及利润率。
 
     参数:
-        report_date: 'YYYY-MM-DD'  报告生成日期（PDT 时间，通常是 PDT 昨天）
+        report_date: 'YYYY-MM-DD'  报告生成日期（美国站已结束日）
         shop_id:     None=所有店铺, int=指定店铺
         sku_filter:  None=所有SKU, 'XXX'=仅生成指定SKU
     """
@@ -440,6 +470,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
         exchange_rate = None
         total_affected = 0
         source_dates = {}
+        failures = []
 
         for sid in shops:
             log_id = _log_generation_start(report_type, period, sid)
@@ -450,10 +481,12 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
 
                     # 数据窗口终点: report_business 最新已生成日期（确保数据完整）
                     cursor.execute(
-                        "SELECT MAX(report_date) AS latest FROM report_business WHERE report_type='daily' AND shop_id=%s AND total_sales > 0",
-                        (sid,))
+                        "SELECT MAX(report_date) AS latest FROM report_business WHERE report_type='daily' AND shop_id=%s AND report_date<=%s",
+                        (sid,calendar.closed_day()))
                     row = cursor.fetchone()
-                    data_end = row['latest'] if row and row['latest'] else datetime.strptime(report_date, '%Y-%m-%d').date()
+                    data_end = row['latest'] if row and row['latest'] else None
+                    if not data_end:
+                        raise ValueError('尚无已生成的经营日报')
 
                     windows = {
                         '1d':  (data_end, data_end),
@@ -465,13 +498,7 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                     window_keys = ['1d', '3d', '7d', '14d', '30d']
 
                     # ---- 1. 活跃 SKU 列表 ----
-                    if sku_filter:
-                        cursor.execute(
-                            "SELECT asin, seller_sku AS sku, product_name FROM products WHERE status=1 AND seller_sku = %s", (sku_filter,))
-                    else:
-                        cursor.execute(
-                            "SELECT asin, seller_sku AS sku, product_name FROM products WHERE status=1 AND asin IS NOT NULL AND asin != ''")
-                    products = cursor.fetchall()
+                    products = _shop_products(cursor,sid,sku_filter)
 
                     # ---- 2. 库存 ----
                     cursor.execute("SELECT seller_sku, fulfillable_quantity FROM amazon_inventory WHERE shop_id = %s", (sid,))
@@ -490,18 +517,14 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
 
                     # ---- 4. 总销量 qty (5窗口) ----
                     cursor.execute("""
-                        SELECT oi.seller_sku AS sku,
-                               SUM(CASE WHEN DATE(o.purchase_date) = %s THEN GREATEST(oi.quantity_shipped, oi.quantity_ordered, 1) ELSE 0 END) AS s1,
-                               SUM(CASE WHEN DATE(o.purchase_date) BETWEEN %s AND %s THEN GREATEST(oi.quantity_shipped, oi.quantity_ordered, 1) ELSE 0 END) AS s3,
-                               SUM(CASE WHEN DATE(o.purchase_date) BETWEEN %s AND %s THEN GREATEST(oi.quantity_shipped, oi.quantity_ordered, 1) ELSE 0 END) AS s7,
-                               SUM(CASE WHEN DATE(o.purchase_date) BETWEEN %s AND %s THEN GREATEST(oi.quantity_shipped, oi.quantity_ordered, 1) ELSE 0 END) AS s14,
-                               SUM(CASE WHEN DATE(o.purchase_date) BETWEEN %s AND %s THEN GREATEST(oi.quantity_shipped, oi.quantity_ordered, 1) ELSE 0 END) AS s30
-                        FROM amazon_orders o
-                        JOIN amazon_order_items oi ON o.amazon_order_id = oi.amazon_order_id AND o.shop_id = oi.shop_id
-                        WHERE o.shop_id = %s
-                          AND DATE(o.purchase_date) BETWEEN %s AND %s
-                          AND o.order_status NOT IN ('Canceled', 'PendingAvailability')
-                        GROUP BY oi.seller_sku
+                        SELECT sku,
+                               SUM(CASE WHEN report_date=%s THEN sales_qty ELSE 0 END) AS s1,
+                               SUM(CASE WHEN report_date BETWEEN %s AND %s THEN sales_qty ELSE 0 END) AS s3,
+                               SUM(CASE WHEN report_date BETWEEN %s AND %s THEN sales_qty ELSE 0 END) AS s7,
+                               SUM(CASE WHEN report_date BETWEEN %s AND %s THEN sales_qty ELSE 0 END) AS s14,
+                               SUM(CASE WHEN report_date BETWEEN %s AND %s THEN sales_qty ELSE 0 END) AS s30
+                        FROM sku_profit WHERE shop_id=%s AND report_date BETWEEN %s AND %s
+                        GROUP BY sku
                     """, (
                         str(data_end),
                         str(windows['3d'][0]), str(windows['3d'][1]),
@@ -691,8 +714,12 @@ def generate_sku_sales(report_date, shop_id=None, sku_filter=None):
                 conn.rollback()
                 if log_id:
                     _log_generation_end(log_id, 'failed', 0, str(e)[:500])
-                raise
+                if len(shops)==1:
+                    raise
+                failures.append(str(sid))
 
+        if failures:
+            raise RuntimeError('部分店铺销售汇总失败，详见报表日志 '+', '.join(failures))
         return {"status": "success", "affected_rows": total_affected, "shops_processed": len(shops),
                 "source_dates": source_dates}
     finally:
@@ -1126,7 +1153,7 @@ def _generate_advertising_from_ads(cursor, shop_id, report_type, report_date,
             COALESCE(SUM(orders_30d), 0) AS orders_30d,
             COALESCE(SUM(sales_7d), 0) AS sales_7d,
             COALESCE(SUM(sales_30d), 0) AS sales_30d
-        FROM amazon_ad_spend
+        FROM amazon_ads_raw_reports
         WHERE shop_id = %s AND date BETWEEN %s AND %s
     """, (shop_id, date_start, date_end))
     row = cursor.fetchone()
@@ -1152,7 +1179,7 @@ def _generate_advertising_from_ads(cursor, shop_id, report_type, report_date,
             COALESCE(SUM(orders_30d), 0) AS orders_30d,
             COALESCE(SUM(sales_7d), 0) AS sales_7d,
             COALESCE(SUM(sales_30d), 0) AS sales_30d
-        FROM amazon_ad_spend
+        FROM amazon_ads_raw_reports
         WHERE shop_id = %s AND date BETWEEN %s AND %s AND campaign_id != ''
         GROUP BY campaign_id
     """, (shop_id, date_start, date_end))
@@ -1181,7 +1208,7 @@ def _generate_advertising_from_ads(cursor, shop_id, report_type, report_date,
             COALESCE(SUM(orders_30d), 0) AS orders_30d,
             COALESCE(SUM(sales_7d), 0) AS sales_7d,
             COALESCE(SUM(sales_30d), 0) AS sales_30d
-        FROM amazon_ad_spend
+        FROM amazon_ads_raw_reports
         WHERE shop_id = %s AND date BETWEEN %s AND %s AND ad_group_id != ''
         GROUP BY campaign_id, ad_group_id
     """, (shop_id, date_start, date_end))
@@ -1208,7 +1235,7 @@ def _generate_advertising_from_ads(cursor, shop_id, report_type, report_date,
             COALESCE(SUM(orders_30d), 0) AS orders_30d,
             COALESCE(SUM(sales_7d), 0) AS sales_7d,
             COALESCE(SUM(sales_30d), 0) AS sales_30d
-        FROM amazon_ad_spend
+        FROM amazon_ads_raw_reports
         WHERE shop_id = %s AND date BETWEEN %s AND %s AND asin != ''
         GROUP BY asin
     """, (shop_id, date_start, date_end))
@@ -1274,12 +1301,12 @@ def generate_yesterday_reports():
 
     详细:
       - 日报: 生成最近10天的经营日报 + 广告日报
-      - SKU 利润: 生成 PDT T-1 的 SKU 利润表
-      - SKU 销售汇总: 生成 PDT T-1 的 SKU 销售数据 (v2)
+      - SKU 利润: 与经营日报同步更新
+      - SKU 销售汇总: 以最新日报为止日
       - 库存周转: 生成当前库存周转数据
-      - 时区: 所有 report_date 使用 PDT 时间 (UTC-7)，与 Amazon 数据时间一致
+      - 时区: 经营日期使用美国站太平洋时间，与 Amazon 数据时间一致
     """
-    pdt_today = datetime.now(timezone(timedelta(hours=-7))).date()
+    pdt_today = calendar.closed_day()+calendar.DAY
     results = {}
 
     for i in range(1, 11):
@@ -1288,7 +1315,8 @@ def generate_yesterday_reports():
         results[f'business_daily_{report_date}'] = generate_business_daily(report_date)
 
     yesterday = (pdt_today - timedelta(days=1)).strftime('%Y-%m-%d')
-    results['sku_profit'] = generate_sku_profit(yesterday)
+    latest = results[f'business_daily_{yesterday}']
+    results['sku_profit'] = dict(latest, affected_rows=latest['sku_rows'])
     results['sku_sales'] = generate_sku_sales(yesterday)
     results['inventory_turnover'] = generate_inventory_turnover()
 

@@ -48,6 +48,8 @@ from decimal import Decimal
 
 from blueprints.user_auth import login_required, permission_required
 from services.mysql_service import get_db_connection
+from services.business_reports import calendar, checks, changes
+from services.amazon_finance.accounts import accounts
 from services.cron_tasks.execution import resource_guard
 from services.sku_inventory_decision import attach_decisions, unknown as unknown_inventory_decision
 from services.report_generator import (
@@ -173,6 +175,37 @@ def _marketplace_currency(marketplace_id):
 # 1. 经营报表
 # ============================================================
 
+@reports_bp.get('/reports/business/calendar')
+@login_required
+@permission_required('reports:page')
+def business_calendar():
+    db = get_db_connection()
+    try:
+        with db.cursor() as cur:
+            return jsonify(status='success',data=calendar.overview(cur,request.args.get('shop_id',type=int)))
+    finally:
+        db.close()
+
+
+@reports_bp.get('/reports/business/pending')
+@login_required
+@permission_required('reports:page')
+@permission_required('amazon_orders:page')
+def business_pending():
+    db = get_db_connection()
+    try:
+        with db.cursor() as cur:
+            a = changes.current(cur,request.args.get('shop_id',type=int))
+            if not a:
+                raise ValueError()
+            rows = checks.details(cur,a,request.args.get('date'))
+            return jsonify(status='success',data=_to_json_serializable(rows))
+    except ValueError:
+        return jsonify(status='error',message='店铺或日期无效'),400
+    finally:
+        db.close()
+
+
 @reports_bp.route('/reports/business', methods=['GET'])
 @login_required
 @permission_required('reports:page')
@@ -280,6 +313,7 @@ def list_business_reports():
                         LIMIT %s OFFSET %s
                     """, params + [page_size, offset])
                     rows = cursor.fetchall()
+                    checks.attach(cursor,rows,[a for _,_,a in accounts(cursor)])
 
                 return jsonify({
                     "status": "success",
@@ -484,6 +518,8 @@ def trigger_business_report():
         if not period:
             return jsonify({"status": "error", "message": "period 参数必填（如 2026-05-18）"}), 400
 
+        if calendar.as_day(period)>calendar.closed_day():
+            return jsonify(status='error',message='该站点业务日尚未结束'),400
         result = generate_business_daily(period, shop_id)
         return jsonify({"status": "success", "message": "生成完成", "data": result})
     except Exception as e:
@@ -801,6 +837,8 @@ def trigger_sku_profit():
         from datetime import timedelta
         start = datetime.strptime(period_start, '%Y-%m-%d')
         end = datetime.strptime(period_end, '%Y-%m-%d')
+        if start>end or end.date()>calendar.closed_day():
+            return jsonify(status='error',message='日期范围无效或站点业务日尚未结束'),400
         d = start
         total = 0
         while d <= end:
@@ -1210,8 +1248,7 @@ def trigger_sku_sales():
         shop_id = data.get('shop_id')
 
         if not report_date:
-            from datetime import timezone
-            report_date = datetime.now(timezone(timedelta(hours=-7))).date().strftime('%Y-%m-%d')
+            report_date = str(calendar.closed_day())
 
         result = generate_sku_sales(report_date, shop_id)
         return jsonify({"status": "success", "message": f"生成完成，{result['affected_rows']} 条", "data": result})
@@ -1240,8 +1277,7 @@ def trigger_sku_sales_single(sku):
         if not shop_id:
             return jsonify({"status": "error", "message": "shop_id 必填"}), 400
         if not report_date:
-            from datetime import timezone
-            report_date = datetime.now(timezone(timedelta(hours=-7))).date().strftime('%Y-%m-%d')
+            report_date = str(calendar.closed_day())
 
         # 限制生成范围到指定 SKU
         result = generate_sku_sales(report_date, shop_id, sku_filter=sku)
@@ -1293,7 +1329,7 @@ def sku_sales_trend():
         if end_at_latest and (shop_id is None or start_date or end_date):
             return jsonify({"status": "error", "message": "按最新日报查询必须指定店铺，且不能同时指定起止日期"}), 400
 
-        today = datetime.now().date()
+        today = calendar.closed_day() + calendar.DAY
         if start_date or end_date:
             try:
                 start_d = datetime.strptime(start_date, '%Y-%m-%d').date() if start_date else today - timedelta(days=30)

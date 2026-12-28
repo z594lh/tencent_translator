@@ -18,6 +18,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.insert(0, PROJECT_ROOT)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
+from services.business_reports.calendar import closed_day
 from scripts.cron import _now_str
 
 
@@ -84,5 +85,5 @@ if __name__ == '__main__':
             run(shop_id=args.shop, date_str=d.strftime("%Y-%m-%d"), force_refresh=args.force)
             d += timedelta(days=1)
     else:
-        date_str = args.date or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        date_str = args.date or str(closed_day())
         run(shop_id=args.shop, date_str=date_str, force_refresh=args.force)

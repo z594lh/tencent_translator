@@ -56,10 +56,12 @@ def version(row):
     if config.get('schema')!=SCHEMA:return None
     result=validate(config)
     # 只升级旧版未定制的默认协议，原始发布记录及已冻结的任务不变。
-    if 'specs.read_ad_actions' not in config.get('language',{}):
-        for row in language.CATALOG:
-            if row.get('previous_default')==result['language'][row['key']]:
-                result['language'][row['key']]=row['default']
+    legacy = 'specs.read_ad_actions' not in config.get('language',{})
+    for entry in language.CATALOG:
+        key = entry['key']
+        if legacy or key in ('facts.ac9d059e6f76','facts.bb6f5939a4ec'):
+            if entry.get('previous_default')==result['language'][key]:
+                result['language'][key]=entry['default']
     return result
 
 

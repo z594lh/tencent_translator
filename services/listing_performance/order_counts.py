@@ -1,12 +1,12 @@
 """人员实时SKU绩效的订单数只读补充，仅支持SKU日报日期口径。
 
 performance_service/breakdown_service使用本模块补充SKU日报本身没有的订单数。
-SKU模式按源订单存储日期对齐日报、按该业务日零点历史负责人归属，与日报金额一致。
+SKU模式按站点购买日对齐日报、按该业务日零点历史负责人归属，与日报金额一致。
 从真实已发货订单项构建去重集合，不重算利润、不写报表或绩效快照。
 跨SKU/人员可有同一订单，不能把行订单数简单相加当全店订单数。
 """
 from collections import defaultdict
-from datetime import datetime, time, timedelta
+from services.business_reports.calendar import bounds, purchase_day
 from services.listing_performance import ownership_repository as ownership
 from services.listing_performance.common import DomainError, day_bounds, identity
 
@@ -15,16 +15,14 @@ def read(cursor, shop, market, first, last, config, basis, allowed_days=None, al
     """读取真实已发货订单并返回owner/sku/daily/trend四种去重集合索引。
 
     shop/market限定来源，first/last含首尾，config提供负责人业务日时区。
-    allowed_days限制到有SKU日报的相同日期；sku_report按源DATE(purchase_date)对齐。
+    allowed_days限制到有SKU日报的相同日期；sku_report按站点购买日对齐。
     allowed_sku_days可进一步限定实际计入的精确(SKU,日期)，防止有订单但无日报的SKU混入。
     缺商品身份记录missing_orders并complete=False；超10万行报422。
     只读；按SKU业务日零点负责历史归属，不再保留旧订单利润模式分支。
     当前用于实时日报汇总，不得当作历史快照已经冻结的订单数。"""
     if basis != 'sku_report':
         raise DomainError('仅支持SKU日报的订单数统计')
-    # 日报使用存储purchase_date的日期，数量也必须沿用同一日期边界。
-    start = datetime.combine(first, time.min)
-    end = datetime.combine(last + timedelta(days=1), time.min)
+    start, end = bounds(first, last)
     cursor.execute('''SELECT o.amazon_order_id,o.purchase_date,oi.seller_sku,oi.order_item_id,
         oi.item_price_currency_code FROM amazon_orders o LEFT JOIN amazon_order_items oi
         ON oi.shop_id=o.shop_id AND oi.amazon_order_id=o.amazon_order_id
@@ -38,7 +36,7 @@ def read(cursor, shop, market, first, last, config, basis, allowed_days=None, al
     owner_orders, sku_orders, daily_orders, trend_orders = (defaultdict(set) for _ in range(4))
     missing, cache = set(), {}
     for row in rows:
-        day = row['purchase_date'].date()
+        day = purchase_day(row['purchase_date'])
         # 订单数与金额必须覆盖相同的已有SKU日报业务日。
         if allowed_days is not None and day not in allowed_days:
             continue

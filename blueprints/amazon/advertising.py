@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from datetime import datetime, timedelta
 
 import requests
+from services.business_reports.calendar import closed_day
 from flask import Blueprint, request, jsonify
 from html import escape
 from services.permissions import ads_authorization
@@ -656,7 +657,7 @@ def _sync_one_type(client, shop_id, report_type_key, cfg, date_str):
 
 def create_ads_reports(shop_id, date_str=None, force_refresh=False):
     """仅创建报告 + 缓存 report_id，不等完成（不含下载）"""
-    date_str = date_str or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    date_str = date_str or str(closed_day())
     client = _make_client(shop_id)
     result = {"shop_id": shop_id, "date": date_str, "created": [], "skipped": [], "errors": []}
 
@@ -686,7 +687,7 @@ def create_ads_reports(shop_id, date_str=None, force_refresh=False):
 
 def download_ads_reports(shop_id, date_str=None, force_refresh=False):
     """下载已完成报告 + 写入 raw_reports"""
-    date_str = date_str or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    date_str = date_str or str(closed_day())
     client = _make_client(shop_id)
     result = {"shop_id": shop_id, "date": date_str, "downloaded": [], "pending": [], "errors": [], "total_rows": 0}
 
@@ -749,9 +750,6 @@ def _maybe_insert_rebuild_task(shop_id, date_str):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("SELECT 1 FROM report_business WHERE shop_id=%s AND report_date=%s LIMIT 1", (shop_id, date_str))
-            if c.fetchone():
-                c.execute("INSERT IGNORE INTO report_rebuild_tasks (report_date, task_type) VALUES (%s, 'business')", (date_str,))
             c.execute("SELECT 1 FROM report_advertising WHERE shop_id=%s AND report_date=%s LIMIT 1", (shop_id, date_str))
             if c.fetchone():
                 c.execute("INSERT IGNORE INTO report_rebuild_tasks (report_date, task_type) VALUES (%s, 'advertising')", (date_str,))
@@ -762,7 +760,7 @@ def _maybe_insert_rebuild_task(shop_id, date_str):
 
 def run_ads_sync(shop_id, date_str=None, force_refresh=False):
     """全流程同步（供 API 路由使用）：创建 + 下载一次"""
-    date_str = date_str or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    date_str = date_str or str(closed_day())
     create_ads_reports(shop_id, date_str, force_refresh=force_refresh)
     return download_ads_reports(shop_id, date_str, force_refresh=force_refresh)
 
@@ -779,7 +777,7 @@ def trigger_sync():
     if not shop_id: return jsonify({"status":"error","message":"缺少 shop_id"}), 400
     try: shop_id = int(shop_id)
     except (ValueError,TypeError): return jsonify({"status":"error","message":"shop_id 必须是整数"}), 400
-    date_str = data.get('date') or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    date_str = data.get('date') or str(closed_day())
     force = data.get('force', False)
     return jsonify({"status":"success","data":run_ads_sync(shop_id, date_str, force_refresh=force)})
 
@@ -791,7 +789,7 @@ def trigger_sync():
 def trigger_sync_all():
     from services.shop_service import get_all_active_shops
     data = request.get_json() or {}
-    date_str = data.get('date') or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+    date_str = data.get('date') or str(closed_day())
     force = data.get('force', False)
     results = []
     for s in get_all_active_shops():

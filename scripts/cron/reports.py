@@ -18,6 +18,8 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 import argparse
 from datetime import datetime, timedelta
+from services.business_reports import calendar, changes
+from services.mysql_service import get_db_connection
 from scripts.cron import _now_str
 import services.notification_handlers  # noqa: F401 注册事件处理器
 
@@ -25,7 +27,9 @@ import services.notification_handlers  # noqa: F401 注册事件处理器
 def run_daily(start=None, end=None):
     from services.report_generator import generate_business_daily, generate_sku_sales, generate_inventory_turnover
     now_str = _now_str()
-    today = datetime.now().date()
+    today = calendar.closed_day()
+    if bool(start) != bool(end) or (start and (start>end or calendar.as_day(end)>today)):
+        raise ValueError('日期范围无效或美国站业务日尚未结束')
 
     if start and end:
         dates = []
@@ -36,10 +40,20 @@ def run_daily(start=None, end=None):
             d += timedelta(days=1)
         print(f"[{now_str}] [Cron] 生成 {start} ~ {end} 日报, 共 {len(dates)} 天...")
     else:
-        dates = [(today - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(1, 11)]
+        dates = [(today - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(10)]
         print(f"[{now_str}] [Cron] 开始生成最近10天日报...")
 
     failures = 0
+    if not start:
+        db = get_db_connection()
+        try:
+            changes.inspect_history(db)
+        except Exception as exc:
+            db.rollback()
+            failures += 1
+            print(f'[经营] 历史巡检失败 {type(exc).__name__}')
+        finally:
+            db.close()
     for report_date in dates:
         try:
             result = generate_business_daily(report_date)

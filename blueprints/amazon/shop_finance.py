@@ -6,6 +6,7 @@ from flask import Blueprint, Response, jsonify, request, send_file, current_app
 
 from blueprints.user_auth import login_required, permission_required
 from services.amazon_finance import queries
+from services.business_reports import reconciliation
 from services.amazon_finance.export import workbook
 from services.mysql_service import get_db_connection
 
@@ -18,10 +19,10 @@ def no_cache(response):
     return response
 
 
-def read(fn=None, *, exporting=False):
+def read(fn=None, *, exporting=False, business=False):
     """先验证访问权限，再打开只读事务。"""
     if fn is None:
-        return lambda endpoint: read(endpoint, exporting=exporting)
+        return lambda endpoint: read(endpoint, exporting=exporting, business=business)
 
     @wraps(fn)
     def handler():
@@ -41,6 +42,8 @@ def read(fn=None, *, exporting=False):
             return jsonify(status='error',message='财务数据读取失败，请检查同步记录及迁移状态'),500
         finally:
             db.close()
+    if business:
+        handler = permission_required('reports:page')(handler)
     if exporting:
         handler = permission_required('shop_finance:export')(handler)
     return login_required(permission_required('shop_finance:view')(handler))
@@ -56,6 +59,12 @@ def options(cur,args):
 @read
 def summary(cur,args):
     return queries.summary(cur,queries.period(cur,args),args.get('view','full'))
+
+
+@shop_finance_bp.get('/business')
+@read(business=True)
+def compare_business(cur,args):
+    return reconciliation.compare(cur,args,trace=args.get('trace')=='1')
 
 
 @shop_finance_bp.get('/lines')

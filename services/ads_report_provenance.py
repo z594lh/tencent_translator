@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pymysql
 from services.mysql_service import get_db_connection
+from services.business_reports import changes
 
 TABLE = 'amazon_ads_report_imports'
 CONTENT_ROW_LIMIT = 50000
@@ -190,6 +191,8 @@ def finish_import(cur, import_id, shop, kind, day, expected_count):
                 (len(rows), fingerprint(rows), int(coherent), import_id))
 
 
+
+
 def import_report(shop_id, kind, day, report_id, rows, writer, force_refresh=False, evidence=None, source_count=None):
     """同一短事务保存数据、来源和缓存代次；外部状态查询/下载均由调用方提前完成。"""
     conn = get_db_connection()
@@ -219,6 +222,8 @@ def import_report(shop_id, kind, day, report_id, rows, writer, force_refresh=Fal
                 cur.execute('''UPDATE amazon_ads_report_cache SET status='COMPLETED',insert_flag=1,updated_at=NOW()
                     WHERE shop_id=%s AND report_type=%s AND report_date=%s AND report_id=%s''',
                     (shop_id, kind, day, str(report_id)))
+            if kind in ('spCampaigns','spAdvertisedProduct'):
+                changes.enqueue(cur,changes.current(cur,shop_id),[day])
         conn.commit()
         return result
     except Exception:

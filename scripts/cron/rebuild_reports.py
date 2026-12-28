@@ -19,7 +19,7 @@ from datetime import datetime
 from scripts.cron import _now_str
 from services.mysql_service import get_db_connection
 from services.amazon_finance.report_queue import consume
-from services.report_generator import generate_business_daily, generate_advertising_daily
+from services.report_generator import generate_sku_sales, generate_business_daily, generate_advertising_daily
 
 
 def run():
@@ -54,7 +54,7 @@ def run():
                 except:
                     pass
         conn.commit()
-        pending_failures = consume(conn, generate_business_daily)
+        pending_failures = consume(conn, generate_business_daily, refresh=generate_sku_sales)
         return int(failed or bool(pending_failures))
     finally:
         conn.close()

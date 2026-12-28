@@ -8,8 +8,8 @@
     python scripts/cron/ads_create.py --start 2026-06-20 --end 2026-06-25  日期范围
     python scripts/cron/ads_create.py --force              强制重建（清除旧缓存）
 
-定时: 建议每天早上 6:00 执行
-      crontab: 0 6 * * * cd /path && python scripts/cron/ads_create.py >> log/ads_create.log 2>&1
+定时: 建议北京时间每天 16:10 执行
+      crontab: 10 16 * * * cd /path && python scripts/cron/ads_create.py >> log/ads_create.log 2>&1
 """
 import os, sys, importlib.util, argparse
 from datetime import datetime, timedelta
@@ -18,6 +18,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.insert(0, PROJECT_ROOT)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
+from services.business_reports.calendar import closed_day
 from scripts.cron import _now_str
 
 
@@ -83,5 +84,5 @@ if __name__ == '__main__':
             run(shop_id=args.shop, date_str=d.strftime("%Y-%m-%d"), force_refresh=args.force)
             d += timedelta(days=1)
     else:
-        date_str = args.date or (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+        date_str = args.date or str(closed_day())
         run(shop_id=args.shop, date_str=date_str, force_refresh=args.force)

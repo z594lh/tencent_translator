@@ -2,13 +2,12 @@
 import json
 from collections import defaultdict
 from decimal import Decimal
-from uuid import uuid4
 
 from ..accounts import active_account
 from .fees import extract_fees_from_items
 
 
-def by_orders(cur,a,orders):
+def by_orders(cur,a,orders,refund_sources=None):
     """只返回经营报表所需商品数据，同笔退款只取一次交易净额。"""
     if not orders:
         return [],{}
@@ -38,6 +37,8 @@ def by_orders(cur,a,orders):
             if identity in seen:
                 raise ValueError('同一暂缓退款有多笔放款，请核对原始流水')
             seen.add(identity)
+            if refund_sources is not None:
+                refund_sources.append((tx['amazon_order_id'],tx['transaction_id'],-tx['amount']))
             # 优先使用可完整守恒的商品净额。仅一款商品时整笔归属该商品。
             items = tx['items']
             skus = orders[tx['amazon_order_id']]
@@ -51,23 +52,6 @@ def by_orders(cur,a,orders):
                 # 未分摊金额只计入店铺，不能把退款摊给当天其他商品。
                 refunds[None] -= tx['amount']
     return shipments,dict(refunds)
-
-
-def schedule(cur,a,orders):
-    """只重建已存在的购买日报，避免新订单提前触发当日报表。"""
-    if not orders or a.market!='ATVPDKIKX0DER':
-        return
-    cur.execute("""SELECT DISTINCT DATE(o.purchase_date) day FROM amazon_orders o
-        JOIN report_business b ON b.shop_id=o.shop_id AND b.report_type='daily'
-         AND b.report_date=DATE(o.purchase_date)
-        WHERE o.shop_id=%s AND o.marketplace_id=%s AND o.amazon_order_id IN %s""",
-        (a.id,a.market,tuple(orders)))
-    dates = cur.fetchall()
-    if dates:
-        cur.executemany("""INSERT INTO amazon_finance_report_queue
-            (scope_id,shop_id,report_date,change_id,requested_at) VALUES (%s,%s,%s,%s,UTC_TIMESTAMP())
-            ON DUPLICATE KEY UPDATE change_id=VALUES(change_id),requested_at=VALUES(requested_at),attempts=0""",
-            [(a.scope,a.id,r['day'],uuid4().hex) for r in dates])
 
 
 def list_transactions(cur,shop_id,amazon_order_id=None,transaction_type=None,page=None,page_size=20):

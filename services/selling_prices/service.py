@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 
 from services.amazon_finance.accounts import active_account
+from services.business_reports.calendar import bounds, supported
 from services.amazon_finance.orders.repository import by_orders
 from services.mysql_service import get_db_connection
 from . import repository as repo
@@ -115,7 +116,7 @@ def assemble(lines, finance_rows, estimate):
                 financial_free_replacements[sku] = financial_free_replacements.get(sku, 0) + qty
             if result['source'] == 'fba_replacement_financial':
                 result['evidence']['financial_item_total'] = dict(currencyCode='USD',currencyAmount=item['item_amount'])
-            result['evidence'].update(transaction_id=frow['transaction_id'], transaction_status=frow['transaction_status'], item_index=index)
+            result['evidence'].update(fba=item['fba'], commission=item['commission'], transaction_id=frow['transaction_id'], transaction_status=frow['transaction_status'], item_index=index)
             results.append((line, result, line['order_item_id']))
             financial_qty[sku] = financial_qty.get(sku, 0) + qty
             if result['line_amount'] is not None:
@@ -137,9 +138,9 @@ def assemble(lines, finance_rows, estimate):
             result = resolve(quantity=qty, order_amount=line['item_price_amount'], order_discount=line['promotion_discount_amount'])
             if line['item_price_currency_code'] != 'USD' or (line['promotion_discount_amount'] and line['promotion_discount_currency_code'] != 'USD'):
                 result = repo.missing(qty, 'USD', 'order_currency_mismatch')
+            result['quantity'] = remaining
             if remaining != qty and result['line_amount'] is not None:
                 result['line_amount'] = money(result['line_amount'] * remaining / qty)
-                result['quantity'] = remaining
                 result['unit_price'] = result['line_amount'] / remaining
                 # 订单仅有整行总额，剩余包裹按单件均值暂估，不能标成已确认发货金额。
                 result['status'] = 'estimated'
@@ -206,25 +207,27 @@ def day_data(shop_id, day, *, connection=None):
             account = repo.scope(cur, shop_id)
             if account[1] != 'ATVPDKIKX0DER':
                 raise PriceUnavailable('report_currency_not_supported')
-            cur.execute('''SELECT oi.id,oi.amazon_order_id,oi.order_item_id,oi.seller_sku,oi.asin,
+            start,stop = bounds(day)
+            cur.execute('''SELECT o.order_status,oi.id,oi.amazon_order_id,oi.order_item_id,oi.seller_sku,oi.asin,
                 oi.quantity_ordered,oi.quantity_shipped,oi.item_price_amount,oi.item_price_currency_code,
                 oi.promotion_discount_amount,oi.promotion_discount_currency_code, o.purchase_date,o.is_business_order,
                 o.is_replacement_order,o.replaced_order_id,o.fulfillment_channel,o.order_total_amount
                 FROM amazon_orders o JOIN amazon_order_items oi ON o.shop_id=oi.shop_id AND o.amazon_order_id=oi.amazon_order_id
-                WHERE o.shop_id=%s AND DATE(o.purchase_date)=%s AND o.marketplace_id=%s AND oi.marketplace_id=%s
-                AND o.order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, day, account[1], account[1]))
+                WHERE o.shop_id=%s AND o.purchase_date>=%s AND o.purchase_date<%s AND o.marketplace_id=%s AND oi.marketplace_id=%s
+                AND o.order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, start, stop, account[1], account[1]))
             lines = list(cur.fetchall())
-            cur.execute('''SELECT COUNT(*) AS expected FROM amazon_orders WHERE shop_id=%s AND DATE(purchase_date)=%s
-                AND order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, day))
+            cur.execute('''SELECT COUNT(*) AS expected FROM amazon_orders WHERE shop_id=%s AND purchase_date>=%s AND purchase_date<%s
+                AND marketplace_id=%s AND order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, start, stop,account[1]))
             if cur.fetchone()['expected'] != len({r['amazon_order_id'] for r in lines}):
                 raise PriceUnavailable('order_items_incomplete_or_scope_mismatch')
             account_finance = active_account(cur,shop_id)
-            if (account_finance.market,account_finance.credential,account_finance.region)!=account[1:]:
+            if not supported(account_finance) or (account_finance.market,account_finance.credential,account_finance.region)!=account[1:]:
                 raise PriceUnavailable('financial_scope_mismatch')
             orders = {}
             for line in lines:
                 orders.setdefault(line['amazon_order_id'],set()).add(line['seller_sku'])
-            finance,refunds = by_orders(cur,account_finance,orders)
+            refund_sources = []
+            finance,refunds = by_orders(cur,account_finance,orders,refund_sources)
             snapshots = {}
             listing_offers = {}
             first_ready = None
@@ -295,7 +298,7 @@ def day_data(shop_id, day, *, connection=None):
                 return failure
 
             data = assemble(lines, finance, estimate)
-            data['refunds'] = refunds
+            data.update(refunds=refunds, refund_sources=refund_sources, account=account_finance)
             errors = []
             warnings = {'catalog_estimates': 0, 'sync_gap_estimates': 0, 'missing_prices': {}}
             for line, result, identifier in data['results']:

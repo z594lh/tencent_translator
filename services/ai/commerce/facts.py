@@ -2,6 +2,7 @@
 from services.ai.prompts.language import text as model_text
 
 from collections import Counter
+from services.business_reports.calendar import US_ZONE
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -259,8 +260,8 @@ def load(params, *, sections=repo.SECTIONS):
     asin = str(params.get('asin') or '').strip().upper()
     if not re.fullmatch(r'[A-Z0-9]{10}', asin):
         raise DomainError(model_text('facts.c762711baf30'))
-    # 仅支持当前已核实的源报表固定UTC-7，不依赖服务器本地时区。
-    today = datetime.now(timezone(timedelta(hours=-7))).date()
+    # 与美国站经营报表的自然日对齐，不依赖服务器本地时区。
+    today = datetime.now(US_ZONE).date()
     end = parse_date(params.get('report_date') or str(today - timedelta(days=1)))
     if end >= today:
         raise DomainError(model_text('facts.4e7c1330efe1'))

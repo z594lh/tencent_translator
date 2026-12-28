@@ -20,6 +20,7 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 import argparse
 from datetime import datetime, timedelta
+from services.business_reports.calendar import closed_day
 from scripts.cron import _now_str
 
 
@@ -36,7 +37,7 @@ def run_ads_daily(date_str=None, start=None, end=None):
         print(f"[{_now_str()}] [AdsReport] 生成 {start} ~ {end} 广告日报, 共 {len(dates)} 天...")
     else:
         if date_str is None:
-            date_str = (datetime.now() - timedelta(days=1)).strftime('%Y-%m-%d')
+            date_str = str(closed_day())
         dates = [date_str]
 
     for report_date in dates:

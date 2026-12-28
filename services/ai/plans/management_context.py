@@ -3,6 +3,7 @@ from services.ai import database
 from services.ai.actions import registry
 from services.ai.prompts.language import text as model_text
 
+from services.business_reports.calendar import US_ZONE
 from datetime import date, datetime, timedelta, timezone
 import json
 from services.ai.plans import plan_store, execution_store, platform_operations as interfaces
@@ -12,7 +13,7 @@ from services.ai.plans.observation_status import review_due
 from services.listing_performance.common import DomainError
 
 BJ=timezone(timedelta(hours=8))
-SOURCE_ZONE=timezone(timedelta(hours=-7))
+SOURCE_ZONE=US_ZONE
 
 
 def same_account(before,now):

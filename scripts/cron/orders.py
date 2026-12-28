@@ -14,6 +14,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 from datetime import datetime, timedelta
+from services.business_reports.calendar import ORDER_STORAGE
 from scripts.cron import _now_str
 from services.mysql_service import get_db_connection
 from services.shop_service import get_all_active_shops
@@ -24,7 +25,7 @@ def _get_recent_order_ids(shop_id, hours):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            since = (datetime.now() - timedelta(hours=hours)).strftime('%Y-%m-%d %H:%M:%S')
+            since = (datetime.now(ORDER_STORAGE) - timedelta(hours=hours)).strftime('%Y-%m-%d %H:%M:%S')
             cursor.execute("""
                 SELECT amazon_order_id FROM amazon_orders
                 WHERE shop_id = %s AND last_update_date >= %s
@@ -101,8 +102,9 @@ def run_week():
             if result.get('error'):
                 print(f"[{now_str}] [Cron] 店铺[{shop_name}] 本周订单列表同步错误: {result['error']}")
 
-            since_24h = (now - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
-            since_7d = (now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
+            stored_now = datetime.now(ORDER_STORAGE)
+            since_24h = (stored_now - timedelta(hours=24)).strftime('%Y-%m-%d %H:%M:%S')
+            since_7d = (stored_now - timedelta(days=7)).strftime('%Y-%m-%d %H:%M:%S')
             conn = get_db_connection()
             try:
                 with conn.cursor() as cursor:

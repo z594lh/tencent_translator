@@ -115,7 +115,8 @@
   {
     "key": "facts.bb6f5939a4ec",
     "label": "不同来源数据的时区说明",
-    "default": "经营日期沿用源报表固定UTC-7；广告账户历史时区、profile及币种来源未独立核实，不能精确跨源归因。",
+    "previous_default": "经营日期沿用源报表固定UTC-7；广告账户历史时区、profile及币种来源未独立核实，不能精确跨源归因。",
+    "default": "经营日期按美国站太平洋时间，随夏令时调整；广告账户历史时区、profile及币种来源未独立核实，不能精确跨源归因。",
     "category": "tools",
     "locations": [
       "services/ai/commerce/facts.py:18"
@@ -368,7 +369,8 @@
   {
     "key": "facts.ac9d059e6f76",
     "label": "报表日期采用的时区",
-    "default": "UTC-07:00（源报表固定偏移）",
+    "previous_default": "UTC-07:00（源报表固定偏移）",
+    "default": "美国站太平洋时间（America/Los_Angeles，自动切换夏令时）",
     "category": "tools",
     "locations": [
       "services/ai/commerce/facts.py:234"

@@ -1,4 +1,5 @@
 """人工定向补采只允许本店订单，不移动全店增量水位。"""
+from services.business_reports.calendar import ORDER_STORAGE
 from datetime import datetime, timedelta, timezone
 
 from services.mysql_service import get_db_connection
@@ -24,7 +25,7 @@ def _targets(cur, a, order_ids, days_to, days_from):
         return rows
     if not 0 <= days_to < days_from <= 365:
         raise ValueError('订单更新时间范围无效')
-    now = a.local(datetime.utcnow()).replace(tzinfo=None)
+    now = datetime.now(ORDER_STORAGE).replace(tzinfo=None)
     cur.execute(sql+' AND last_update_date BETWEEN %s AND %s',
                 (*args, now-timedelta(days=days_from), now-timedelta(days=days_to)))
     return cur.fetchall()
@@ -44,7 +45,7 @@ def sync_orders(shop_id, days_to=3, days_from=7, order_ids=None):
                 for row in targets:
                     order = row['amazon_order_id']
                     try:
-                        start = row['purchase_date'].replace(tzinfo=a.zone).astimezone(
+                        start = row['purchase_date'].replace(tzinfo=ORDER_STORAGE).astimezone(
                             timezone.utc).replace(tzinfo=None)-timedelta(days=1)
                         count = 0
                         while start < end:

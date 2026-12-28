@@ -14,6 +14,7 @@ from services.shop_service import get_sp_api_client
 from services.mysql_service import get_db_connection
 from services.cron_tasks.execution import resource_guard
 from services.notification_dispatcher import fire
+from services.business_reports import changes
 
 amazon_orders_bp = Blueprint('amazon_orders', __name__, url_prefix='/api')
 
@@ -397,7 +398,7 @@ def _get_order_ids(shop_id, order_statuses=None):
 
 def _iso_to_datetime(iso_str):
     """将 Amazon SP-API 返回的 ISO 8601 UTC 时间转为 PDT (UTC-7) MySQL DATETIME
-    与 Amazon 卖家后台显示时间一致
+    固定偏移仅用于订单原始存储，报表使用站点时区换算
     """
     if not iso_str:
         return None
@@ -413,7 +414,7 @@ def _iso_to_datetime(iso_str):
 
         try:
             dt_utc = datetime.fromisoformat(s)
-            # 转为 PDT (UTC-7)，与 Amazon 卖家后台显示一致
+            # 固定存储时钟不随夏令时改变
             pdt_tz = dt_timezone(timedelta(hours=-7))
             dt_pdt = dt_utc.astimezone(pdt_tz)
             return dt_pdt.strftime('%Y-%m-%d %H:%M:%S')
@@ -457,6 +458,9 @@ def sync_orders_to_db(shop_id, orders):
             )
             old_orders = {row['amazon_order_id']: row['order_status'] for row in cursor.fetchall()}
 
+            account = changes.current(cursor,shop_id)
+            ids = {o['AmazonOrderId'] for o in orders}
+            before = changes.orders(cursor,account,ids)
             new_orders = []
 
             for order in orders:
@@ -702,6 +706,7 @@ def sync_orders_to_db(shop_id, orders):
                          order_id=oid,
                          buyer_name=(buyer or {}).get('BuyerName', ''))
 
+            changes.changed_orders(cursor,account,ids,before)
             conn.commit()
     except Exception as e:
         conn.rollback()
@@ -736,6 +741,7 @@ def sync_order_items_to_db(shop_id, order_id, marketplace_id, items):
     count = 0
     try:
         with conn.cursor() as cursor:
+            before = changes.item_snapshot(cursor,shop_id,order_id)
             for item in items:
                 buyer_info = item.get('BuyerInfo', {}) or {}
                 buyer_customized = buyer_info.get('BuyerCustomizedInfo', {}) or {}
@@ -906,6 +912,8 @@ def sync_order_items_to_db(shop_id, order_id, marketplace_id, items):
                 cursor.execute(sql, params)
                 count += 1
 
+            if before != changes.item_snapshot(cursor,shop_id,order_id):
+                changes.changed_orders(cursor,changes.current(cursor,shop_id),[order_id])
             # 更新订单的 items_sync_time
             cursor.execute(
                 "UPDATE amazon_orders SET items_sync_time = NOW() WHERE shop_id = %s AND amazon_order_id = %s",
