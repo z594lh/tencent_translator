@@ -190,7 +190,7 @@ def financial_amount(item, currency):
 
 
 def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=None,
-            financial=None, payload=None, sku='', asin='', at=None, audience='ALL',
+            financial=None, projected=None, payload=None, sku='', asin='', at=None, audience='ALL',
             manual_price=None, mode='current', snapshot_id=None, retrospective=False,
             free_fba_replacement=False):
     """所有利润售价的公开规则入口：实际 > 订单 > 可确认活动暂估；人工假设独立。"""
@@ -200,6 +200,13 @@ def resolve(*, quantity=1, currency='USD', order_amount=None, order_discount=Non
         price=number(manual_price)
         if price is None or price<=0:return outcome(quantity,currency,reasons=['invalid_scenario_price'])
         return outcome(quantity,currency,price*quantity,status='scenario',source='manual_assumption')
+    if projected is not None:
+        # 统一账本已按 financial_amount 解析，补发仍需要订单端证据。
+        if free_fba_replacement and projected['zero_replacement']:
+            return outcome(quantity,currency,Decimal(0),status='actual',source='fba_replacement_financial')
+        error = projected['price_issue']
+        return outcome(quantity,currency,projected['sales'],status='unavailable' if error else 'actual',
+                       source='financial',reasons=[error] if error else [])
     if financial is not None:
         # 补发财务行可能只返回明确的0合计。只识别补发，普通订单的净打款不能替代商品价。
         total = financial.get('totalAmount') or {}

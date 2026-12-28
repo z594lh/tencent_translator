@@ -48,7 +48,7 @@ def _slot(cursor, group):
     cursor.execute('SELECT active_run_id FROM cron_task_slots WHERE group_key=%s FOR UPDATE', (group,))
     row = cursor.fetchone()
     if row is None:
-        raise TaskError('计划任务占用表尚未初始化', 503)
+        raise TaskError(f'计划任务占用表 cron_task_slots 缺少互斥组 {group}，请检查任务迁移', 503)
     return row['active_run_id']
 
 

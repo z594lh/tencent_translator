@@ -5,22 +5,14 @@ import io
 import time
 
 from services.mysql_service import get_db_connection
-from .accounts import accounts
+from .accounts import accounts,locked_account
 from .client import FinanceClient,REPORT_TYPE
-from .ledger import import_history,store
+from .daily import InconsistentLedger
+from .daily_build import rebuild
+from .transactions import checkpoint,progress,incremental,review_history,review_pending
+from .offline import rebuild_orders
+from .orders.fees import refresh_rates
 from .settlements import ownership,report_lines,save_groups,save_report
-
-
-def checkpoint(cur,a,name,start=None,end=None,issue=None):
-    cur.execute("""INSERT INTO amazon_finance_progress
-        (scope_id,component,updated_at,covered_from,covered_to,issue) VALUES (%s,%s,UTC_TIMESTAMP(),%s,%s,%s)
-        ON DUPLICATE KEY UPDATE updated_at=VALUES(updated_at),covered_from=VALUES(covered_from),
-        covered_to=VALUES(covered_to),issue=VALUES(issue)""",(a.scope,name,start,end,issue))
-
-
-def progress(cur,a,name):
-    cur.execute('SELECT * FROM amazon_finance_progress WHERE scope_id=%s AND component=%s',(a.scope,name))
-    return cur.fetchone() or {}
 
 
 def earliest(cur,a,end):
@@ -28,7 +20,7 @@ def earliest(cur,a,end):
     return min(cur.fetchone()['first'] or end,end-timedelta(days=180))-timedelta(days=1)
 
 
-def sync_account(db,a,*,local=False,backfill=False):
+def sync_account(db,a,*,offline=None,backfill=False,rebuild_daily=False):
     cur = db.cursor()
     now = datetime.utcnow().replace(microsecond=0)
     end = now-timedelta(minutes=6)
@@ -43,52 +35,45 @@ def sync_account(db,a,*,local=False,backfill=False):
             db.rollback()
             status = getattr(getattr(exc,'response',None),'status_code','')
             msg = f'{type(exc).__name__} {status}，未完整同步，请重试'
+            if isinstance(exc,InconsistentLedger):
+                msg = str(exc)
             cur.execute("""INSERT INTO amazon_finance_progress(scope_id,component,issue) VALUES (%s,%s,%s)
                 ON DUPLICATE KEY UPDATE issue=VALUES(issue)""",(a.scope,name,msg))
             db.commit()
             failures.append(name)
             print(f'店铺 {a.id} {name} {msg}',flush=True)
 
-    def seed():
-        _,missing = import_history(cur,a)
-        checkpoint(cur,a,'history',issue=f'{missing} 条历史交易未确认卖家或站点' if missing else None)
+    def rollup():
+        count = rebuild(db,cur,a,force=rebuild_daily or offline=='all')
+        state = progress(cur,a,'daily')
+        if count or state.get('issue') or not state.get('updated_at'):
+            checkpoint(cur,a,'daily')
 
-    if not progress(cur,a,'history').get('updated_at') or local:
-        run('history',seed)
-    if local:
+    def orders():
+        rebuild_orders(cur,a)
+        checkpoint(cur,a,'orders')
+        checkpoint(cur,a,'rates')
+
+    if offline or rebuild_daily:
+        if offline in ('orders','all'):
+            run('orders',orders)
+        if offline=='rates':
+            def rates():
+                refresh_rates(cur,a)
+                checkpoint(cur,a,'rates')
+            run('rates',rates)
+        if not failures and (rebuild_daily or offline=='all'):
+            run('daily',rollup)
         return failures
-    client = FinanceClient(a)
+
+    client = None
+    initialized = progress(cur,a,'events').get('covered_to')
     first = earliest(cur,a,end)
 
     def events():
-        state = progress(cur,a,'events')
-        previous = state.get('covered_to')
-        # 新开店铺也要自动初始化历史。中断后从已提交窗口向前重叠一小时恢复。
-        if backfill or not previous:
-            start = initial = first
-        else:
-            start = min(previous,end-timedelta(days=4))-timedelta(hours=1)
-            initial = min(start,state.get('covered_from') or start)
-        while start < end:
-            stop = min(start+timedelta(days=30),end)
-            batch = []
-            for tx in client.transactions(start,stop):
-                meta = tx.get('sellingPartnerMetadata') or {}
-                market = meta.get('marketplaceId') or (tx.get('marketplaceDetails') or {}).get('marketplaceId')
-                if market and market != a.market:
-                    continue
-                batch.append(tx)
-                if len(batch)==200:
-                    if store(cur,a,batch,'api')[1]:
-                        raise ValueError('卖家或站点待核对')
-                    batch = []
-            if store(cur,a,batch,'api')[1]:
-                raise ValueError('卖家或站点待核对')
-            checkpoint(cur,a,'events',initial,stop,'历史同步尚未完成' if stop<end else None)
-            db.commit()
-            if stop==end:
-                break
-            start = stop-timedelta(seconds=1)
+        nonlocal client
+        client = FinanceClient(a)
+        incremental(db,cur,a,client,first,end,backfill)
 
     def groups():
         start = first-timedelta(days=35)
@@ -138,12 +123,17 @@ def sync_account(db,a,*,local=False,backfill=False):
         checkpoint(cur,a,'reports')
 
     run('events',events)
-    run('groups',groups)
-    run('reports',reports)
+    if initialized and not backfill and not failures:
+        run('pending_review',lambda:review_pending(cur,a,client,end))
+        run('history_review',lambda:review_history(cur,a,client,end))
+    run('daily',rollup)
+    if client is not None:
+        run('groups',groups)
+        run('reports',reports)
     return failures
 
 
-def sync(*,local=False,backfill=False,shop_id=None):
+def sync(*,offline=None,backfill=False,shop_id=None,rebuild_daily=False):
     db = get_db_connection()
     failed = False
     try:
@@ -160,21 +150,13 @@ def sync(*,local=False,backfill=False,shop_id=None):
                     print(f'店铺 {sid} 站点配置缺失或重复，跳过')
                     failed = True
                     continue
-                lock = 'shop_finance_'+str(sid)
-                cur.execute('SELECT GET_LOCK(%s,0) acquired',(lock,))
-                if not cur.fetchone()['acquired']:
-                    print(f'店铺 {sid} 正在同步')
-                    failed = True
-                    continue
                 try:
-                    if sync_account(db,a,local=local,backfill=backfill):
-                        failed = True
+                    with locked_account(db,cur,sid) as current:
+                        if sync_account(db,current,offline=offline,backfill=backfill,rebuild_daily=rebuild_daily):
+                            failed = True
                 except Exception as exc:
-                    db.rollback()
                     failed = True
                     print(f'店铺 {sid} 财务同步异常 {type(exc).__name__}',flush=True)
-                finally:
-                    cur.execute('SELECT RELEASE_LOCK(%s)',(lock,))
     finally:
         db.close()
     return not failed

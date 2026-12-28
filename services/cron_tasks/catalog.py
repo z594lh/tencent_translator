@@ -39,8 +39,7 @@ TASKS = {t.id: t for t in (
     _task('listing', 'listing', 'Listing同步', '全部启用店铺，按原脚本同步'),
     _task('inbound_recent', 'inbound', '近期入库同步', '按店铺更新新增、变动、上次失败的计划及未结束货件', '--30min'),
     _task('inbound_full', 'inbound', '完整入库同步', '含近期同步范围，另核对未分仓计划及装箱信息，跳过未变动的已结束货件', '--6h'),
-    _task('finances', 'finances', '财务明细同步', '最近30天；本版仅定时执行', manual=False),
-    _task('shop_finance', 'shop_finance', '店铺财务与结算', '逐店读取亚马逊收支、余额与结算报告，仅更新独立财务账本', manual=False),
+    _task('shop_finance', 'shop_finance', '店铺财务与结算', '逐店增量同步流水、实际费用和结算，更新财务日汇总并登记受影响的经营日报', manual=False),
     _task('product_fees', 'product_fees', '产品费用同步', '全部启用店铺，按原脚本同步'),
     _task('selling_prices', 'selling_prices', '成交价报价与促销同步', '全部启用店铺；只读亚马逊报价与活动，完整成功后发布本地快照，不修改商品或促销'),
     _task('ads_create', 'ads_create', '创建广告报告', '全部启用店铺，昨日；不强制重建'),
@@ -53,7 +52,7 @@ TASKS = {t.id: t for t in (
     _task('ai_operations_daily', 'ai_operations_daily', 'ASIN每日AI托管', '北京时间18:30起，仅登记启用ASIN到持久队列；ai_worker.py随后恢复会话、收费分析及正式执行，入队完成不代表优化完成'),
     _task('ads_report', 'ads_report', '生成广告日报', '昨日广告日报', '--daily'),
     _task('reports', 'reports', '生成经营报表', '按统一成交价规则重算最近10天经营日报及SKU利润，并更新SKU销售和库存汇总', '--daily'),
-    _task('rebuild_reports', 'rebuild_reports', '消费报表重建任务', '处理当前待重建列表，不创建新回填范围'),
+    _task('rebuild_reports', 'rebuild_reports', '消费报表重建任务', '消费原重建任务及财务变更涉及的单店经营、SKU 日报'),
     _task('exchange_rate', 'exchange_rate', '更新汇率', '原脚本默认币种'),
     _task('storage_fee_sync', 'storage_fee_sync', '同步月度仓储费', '全部启用店铺，原脚本默认账期'),
     _task('storage_analysis_sync', 'storage_analysis_sync', '采集仓储完整报告', '全部启用店铺；每日库存健康、最近两个完整月的月费/超龄/超量报告及历史在途续查'),
@@ -61,7 +60,7 @@ TASKS = {t.id: t for t in (
 )}
 GROUPS = sorted({t.group for t in TASKS.values()})
 # 普通业务HTTP页面的原锁名，仅兼容既有入口/旧审计；新计划任务不使用这些锁。
-LEGACY_HTTP_GROUPS = ('orders', 'inventory', 'listing', 'inbound', 'finances', 'product_fees',
+LEGACY_HTTP_GROUPS = ('orders', 'inventory', 'listing', 'inbound', 'product_fees',
                       'reporting', 'ads_entities', 'exchange_rate', 'storage_fees', 'auto_complete')
 
 

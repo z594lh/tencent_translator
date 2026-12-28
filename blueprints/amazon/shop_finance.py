@@ -55,7 +55,7 @@ def options(cur,args):
 @shop_finance_bp.get('/summary')
 @read
 def summary(cur,args):
-    return queries.summary(cur,queries.period(cur,args))
+    return queries.summary(cur,queries.period(cur,args),args.get('view','full'))
 
 
 @shop_finance_bp.get('/lines')

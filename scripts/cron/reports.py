@@ -46,6 +46,8 @@ def run_daily(start=None, end=None):
             if result['shops_processed']:
                 print(f"[{now_str}] [Cron] 经营日报和SKU利润 {report_date} 已处理 {result['shops_processed']} 家店铺")
                 for shop, pricing in result['pricing_warnings'].items():
+                    if float(pricing.get('unassigned_refund', 0)):
+                        print(f"[{now_str}] [Cron] {report_date} shop={shop} 已计入店铺、尚未归属 SKU 的退款 {pricing['unassigned_refund']}")
                     if pricing['sync_gap_estimates'] or pricing['catalog_estimates']:
                         print(f"[{now_str}] [Cron] {report_date} shop={shop} 取价暂估"
                               f"：同步缺口核对 {pricing['sync_gap_estimates']} 行，Listing 报价 {pricing['catalog_estimates']} 行")

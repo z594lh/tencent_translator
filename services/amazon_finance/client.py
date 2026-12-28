@@ -55,10 +55,13 @@ class FinanceClient:
             seen.add(value)
             params = {token:value} if reports else {**params,token:value}
 
-    def transactions(self,start,end):
+    def transactions(self,start,end,order_id=None):
         # 美国站带 marketplaceId 会丢失自配送，必须在本地逐条核对卖家和站点。
+        params = {'postedAfter':iso(start),'postedBefore':iso(end)}
+        if order_id:
+            params.update(relatedIdentifierName='ORDER_ID',relatedIdentifierValue=order_id)
         return self.pages('/finances/2024-06-19/transactions',
-            {'postedAfter':iso(start),'postedBefore':iso(end)},'transactions',2.1)
+            params,'transactions',2.1)
 
     def groups(self,start,end):
         while start < end:

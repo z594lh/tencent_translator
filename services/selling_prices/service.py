@@ -1,10 +1,10 @@
 """利润售价公开服务：当前报价、订单日汇总、只读平台采集。"""
-import json
 import re
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from services.fee_parser import extract_fees_from_items
+from services.amazon_finance.accounts import active_account
+from services.amazon_finance.orders.repository import by_orders
 from services.mysql_service import get_db_connection
 from . import repository as repo
 from .resolver import resolve, money, instant
@@ -31,30 +31,29 @@ def current(cur, shop_id, market, sku, asin=None, *, at=None, audience='ALL', qu
     return result
 
 
-def _json(value, default):
-    return json.loads(value) if isinstance(value, str) else value or default
-
-
 def shipments(rows):
-    """按发货标识去重状态版本，保留同订单的多次发货，不按订单MAX丢弃明细。"""
-    groups = {}; ranks = {'RELEASED':3, 'DEFERRED_RELEASED':2, 'DEFERRED':1}
+    """优先按包裹匹配，缺少包裹号时沿原交易、释放关联去重。"""
+    groups = {}
+    ranks = {'RELEASED':3,'DEFERRED_RELEASED':2,'DEFERRED':1}
+    by_id = {row['transaction_id']:row for row in rows}
+    links = {row['release']:row['transaction_id'] for row in rows if row['release']}
     for row in rows:
-        raw = _json(row['raw_json'], {})
-        identifiers = {r.get('relatedIdentifierName'):r.get('relatedIdentifierValue') for r in raw.get('relatedIdentifiers', [])}
-        key = identifiers.get('SHIPMENT_ID') or identifiers.get('OBFUSCATED_SHIPMENT_ID')
-        if not key:
-            same = [r for r in rows if r['amazon_order_id'] == row['amazon_order_id']]
-            if len(same) > 1:
-                raise PriceUnavailable('financial_shipment_identity_missing')
-            key = row['transaction_id']
-        key = (row['amazon_order_id'], key)
         if row['transaction_status'] not in ranks:
             raise PriceUnavailable('financial_status_unknown')
+        items = row['items']
+        if not items:
+            raise PriceUnavailable('financial_items_not_projected')
+        original = row['deferred'] or links.get(row['transaction_id']) or row['transaction_id']
+        prior = by_id.get(original)
+        key = items[0]['shipment_id']
+        if prior and prior['items']:
+            key = prior['items'][0]['shipment_id'] or key
+        key = (row['amazon_order_id'],key or original)
         previous = groups.get(key)
         rank = ranks[row['transaction_status']]
-        if previous and ranks[previous['transaction_status']] == rank and previous['items_json'] != row['items_json']:
+        if previous and ranks[previous['transaction_status']]==rank and previous['items']!=items:
             raise PriceUnavailable('financial_same_version_conflict')
-        if previous is None or ranks[previous['transaction_status']] < rank:
+        if previous is None or ranks[previous['transaction_status']]<rank:
             groups[key] = row
     return list(groups.values())
 
@@ -68,39 +67,61 @@ def _free_fba_replacement(line):
             and line['promotion_discount_amount'] in (None, 0))
 
 
+def _identical_lines(candidates, items):
+    """同一商品拆成多行、多包且无行号时，只有数量和金额完全等价才按固定顺序分配。"""
+    if len(candidates)<2 or len(items)!=len(candidates) or any(i['order_item_id'] for i in items):
+        return False
+    line_keys = {(r['asin'],max(r['quantity_ordered'] or 0,r['quantity_shipped'] or 0),
+                  r['item_price_amount'],r['promotion_discount_amount'],_free_fba_replacement(r))
+                 for r in candidates}
+    item_keys = {(i['asin'],i['quantity'],i['sales'],i['fba'],i['commission'],i['zero_replacement'])
+                 for i in items}
+    return (len(line_keys)==len(item_keys)==1 and items[0]['quantity']==next(iter(line_keys))[1]
+            and len({r['order_item_id'] for r in candidates})==len(items))
+
+
 def assemble(lines, finance_rows, estimate):
     """纯组装：按订单行/SKU匹配实际金额，部分发货仅补剩余数量，不复制ASIN收入。"""
     results = []; matched_qty = {}; fees = {}; financial_qty = {}; financial_sales = {}; unfinished = {}
     financial_free_replacements = {}
-    for frow in shipments(finance_rows):
-        for index, item in enumerate(_json(frow['items_json'], [])):
-            contexts = [x for x in item.get('contexts', []) if x.get('contextType') == 'ProductContext']
-            if len(contexts) != 1:
+    packages = shipments(finance_rows)
+    grouped, products = {}, {}
+    for line in lines:
+        grouped.setdefault((line['amazon_order_id'],line['seller_sku']),[]).append(line)
+    for package in packages:
+        for item in package['items']:
+            products.setdefault((package['amazon_order_id'],item['sku']),[]).append(item)
+    for frow in packages:
+        for item in frow['items']:
+            index = item['item_no']
+            sku,qty,item_id = item['sku'],item['quantity'],item['order_item_id']
+            if not sku or not qty:
                 raise PriceUnavailable('financial_product_context_ambiguous')
-            ctx = contexts[0]; sku = ctx.get('sku'); qty = ctx.get('quantityShipped')
-            if type(qty) is not int or qty <= 0:
-                raise PriceUnavailable('financial_quantity_invalid')
-            ids = {r.get('itemRelatedIdentifierName'):r.get('itemRelatedIdentifierValue') for r in item.get('relatedIdentifiers', [])}
-            item_id = ids.get('ORDER_ITEM_ID')
-            candidates = [r for r in lines if r['amazon_order_id'] == frow['amazon_order_id'] and r['seller_sku'] == sku
-                          and (not ctx.get('asin') or ctx['asin'] == r['asin']) and (not item_id or item_id == r['order_item_id'])]
+            key = frow['amazon_order_id'],sku
+            candidates = [r for r in grouped.get(key,[]) if
+                          (not item['asin'] or item['asin'] == r['asin']) and (not item_id or item_id == r['order_item_id'])]
+            equivalent = _identical_lines(candidates,products[key])
+            if equivalent:
+                candidates = sorted((r for r in candidates if r['id'] not in matched_qty),key=lambda r:r['id'])[:1]
             if len(candidates) != 1:
                 raise PriceUnavailable('financial_order_line_ambiguous')
             line = candidates[0]; identity = line['id']
             matched_qty[identity] = matched_qty.get(identity, 0) + qty
             replacement = _free_fba_replacement(line)
-            result = resolve(financial=item, quantity=qty, currency='USD', free_fba_replacement=replacement)
+            result = resolve(projected=item, quantity=qty, currency='USD', free_fba_replacement=replacement)
+            if equivalent:
+                result['evidence']['match_basis'] = 'equivalent_lines_by_quantity'
             if replacement and result['line_amount'] == 0:
                 financial_free_replacements[sku] = financial_free_replacements.get(sku, 0) + qty
             if result['source'] == 'fba_replacement_financial':
-                result['evidence']['financial_item_total'] = item['totalAmount']
+                result['evidence']['financial_item_total'] = dict(currencyCode='USD',currencyAmount=item['item_amount'])
             result['evidence'].update(transaction_id=frow['transaction_id'], transaction_status=frow['transaction_status'], item_index=index)
             results.append((line, result, line['order_item_id']))
             financial_qty[sku] = financial_qty.get(sku, 0) + qty
             if result['line_amount'] is not None:
                 financial_sales[sku] = financial_sales.get(sku, Decimal(0)) + result['line_amount']
             # 成本仍使用原有FBA/佣金解析，不引入新的费用算法。
-            _, fba, commission = extract_fees_from_items([item])
+            fba,commission = item['fba'],item['commission']
             entry = fees.setdefault(sku, {'fba':Decimal(0), 'commission':Decimal(0)})
             entry['fba'] += Decimal(str(fba)); entry['commission'] += Decimal(str(commission))
 
@@ -177,9 +198,9 @@ def _catalog_quote(line, qty, at, payload, evidence):
     return result
 
 
-def day_data(shop_id, day):
+def day_data(shop_id, day, *, connection=None):
     """冻结取价审计供报表复用。暂估资料缺失时生成已知金额小计。"""
-    conn = get_db_connection()
+    conn = connection or get_db_connection()
     try:
         with conn.cursor() as cur:
             account = repo.scope(cur, shop_id)
@@ -197,12 +218,13 @@ def day_data(shop_id, day):
                 AND order_status NOT IN ('Canceled','PendingAvailability')''', (shop_id, day))
             if cur.fetchone()['expected'] != len({r['amazon_order_id'] for r in lines}):
                 raise PriceUnavailable('order_items_incomplete_or_scope_mismatch')
-            cur.execute('''SELECT f.transaction_id,f.amazon_order_id,f.transaction_status,f.items_json,f.raw_json
-                FROM amazon_order_finances f JOIN amazon_orders o ON o.shop_id=f.shop_id
-                AND o.amazon_order_id=f.amazon_order_id COLLATE utf8mb4_unicode_ci
-                WHERE o.shop_id=%s AND DATE(o.purchase_date)=%s AND f.marketplace_id=%s
-                AND o.order_status NOT IN ('Canceled','PendingAvailability') AND f.transaction_type='Shipment' ''', (shop_id, day, account[1]))
-            finance = list(cur.fetchall())
+            account_finance = active_account(cur,shop_id)
+            if (account_finance.market,account_finance.credential,account_finance.region)!=account[1:]:
+                raise PriceUnavailable('financial_scope_mismatch')
+            orders = {}
+            for line in lines:
+                orders.setdefault(line['amazon_order_id'],set()).add(line['seller_sku'])
+            finance,refunds = by_orders(cur,account_finance,orders)
             snapshots = {}
             listing_offers = {}
             first_ready = None
@@ -273,6 +295,7 @@ def day_data(shop_id, day):
                 return failure
 
             data = assemble(lines, finance, estimate)
+            data['refunds'] = refunds
             errors = []
             warnings = {'catalog_estimates': 0, 'sync_gap_estimates': 0, 'missing_prices': {}}
             for line, result, identifier in data['results']:
@@ -294,16 +317,20 @@ def day_data(shop_id, day):
                     missing[sku] = missing.get(sku, 0) + result['quantity']
                 elif result['status'] == 'unavailable':
                     errors.append(line['seller_sku'] + ':' + ','.join(reasons))
+            warnings['unassigned_refund'] = str(refunds.get(None,0))
             data['pricing_warnings'] = warnings
-        conn.commit()
+        if connection is None:
+            conn.commit()
         if errors:
             raise PriceUnavailable(';'.join(errors[:10]))
         return data
     except Exception:
-        conn.rollback()
+        if connection is None:
+            conn.rollback()
         raise
     finally:
-        conn.close()
+        if connection is None:
+            conn.close()
 
 
 def sync(shop_id):

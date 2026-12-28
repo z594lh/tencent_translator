@@ -4,6 +4,10 @@ import re
 from decimal import Decimal
 
 from .accounts import utc
+from .daily import invalidate
+from .orders.items import replace_items
+from .orders.fees import refresh_rates
+from .orders.repository import schedule
 
 CASH = {'Transfer','DebtRecovery','AdhocDisbursement'}
 INCOME_TYPES = {'Shipment','Refund','ProductAdsPayment','RemovalShipment','Retrocharge',
@@ -70,10 +74,15 @@ def split(tx, currency, total):
     return lines
 
 
-def prepare(account, tx, origin):
+def transaction_market(account, tx):
     metadata = tx.get('sellingPartnerMetadata') or {}
     markets = {v for v in (metadata.get('marketplaceId'), (tx.get('marketplaceDetails') or {}).get('marketplaceId')) if v}
-    if markets != {account.market} or metadata.get('sellingPartnerId') != account.seller:
+    if len(markets)==1 and metadata.get('sellingPartnerId')==account.seller:
+        return next(iter(markets))
+
+
+def prepare(account, tx, origin):
+    if transaction_market(account,tx) != account.market:
         return None
     tid = tx['transactionId']
     posted = utc(tx['postedDate'])
@@ -81,7 +90,12 @@ def prepare(account, tx, origin):
     currency, amount = obj['currencyCode'], money(obj['currencyAmount'])
     if not tid or not posted or not re.fullmatch('[A-Z]{3}', currency):
         raise ValueError('交易信息不完整')
-    refs = {r['relatedIdentifierName']:r.get('relatedIdentifierValue') for r in tx.get('relatedIdentifiers') or []}
+    refs = {}
+    for ref in tx.get('relatedIdentifiers') or []:
+        name,value = ref['relatedIdentifierName'],ref.get('relatedIdentifierValue')
+        if name in ('ORDER_ID','RELEASE_TRANSACTION_ID','DEFERRED_TRANSACTION_ID') and name in refs and refs[name]!=value:
+            raise ValueError('同笔交易存在多个相互冲突的归属')
+        refs[name] = value
     products = sorted({ctx[key] for item in tx.get('items') or [] for ctx in item.get('contexts') or []
                        for key in ('sku','asin') if ctx.get(key)})
     event = (account.scope,account.id,tid,posted,currency,amount,tx['transactionType'],tx['transactionStatus'],
@@ -99,8 +113,10 @@ UPSERT = ('INSERT INTO amazon_finance_events (' + ','.join(COLUMNS) + ') VALUES 
           ','.join(f'{k}=VALUES({k})' for k in COLUMNS[3:]))
 
 
-def store(cur, account, transactions, origin):
+def store(cur, account, transactions, origin, *, offline=False, rate_skus=None):
     records = {}
+    originals = {}
+    affected = set()
     skipped = 0
     for tx in transactions:
         row = prepare(account,tx,origin)
@@ -108,9 +124,27 @@ def store(cur, account, transactions, origin):
             skipped += 1
             continue
         key = row[0][2]
-        if key in records and records[key][0][:14] != row[0][:14]:
+        if key in records and originals[key]!=tx:
             raise ValueError('同一交易编号的金额或归属存在冲突')
         records[key] = row
+        originals[key] = tx
+    received = len(records)
+    if records:
+        cur.execute("""SELECT transaction_id,posted_at,currency,deferred_id,release_id,raw_json,kind,order_id
+            FROM amazon_finance_events WHERE scope_id=%s AND transaction_id IN %s""",
+            (account.scope,tuple(records)))
+        changes = []
+        for prior in cur.fetchall():
+            tid = prior['transaction_id']
+            # 重叠同步时保留完全相同的交易，不重复拆写，不触发无关日期重算。
+            if json.loads(prior['raw_json'])==originals[tid]:
+                del records[tid]
+                continue
+            if prior['kind'] in ('Shipment','Refund') and prior['order_id']:
+                affected.add(prior['order_id'])
+            changes.append((tid,prior['posted_at'],prior['currency'],prior['deferred_id'],prior['release_id']))
+        changes.extend((e[2],e[3],e[4],e[11],e[12]) for e,_ in records.values())
+        invalidate(cur,account,changes)
     if records:
         cur.executemany(UPSERT,[x[0] for x in records.values()])
         cur.execute('DELETE FROM amazon_finance_entries WHERE scope_id=%s AND transaction_id IN %s',
@@ -118,14 +152,23 @@ def store(cur, account, transactions, origin):
         cur.executemany('''INSERT INTO amazon_finance_entries
             (scope_id,transaction_id,line_no,category,item_path,amount) VALUES (%s,%s,%s,%s,%s,%s)''',
             [line for _,lines in records.values() for line in lines])
-    return len(records),skipped
+        if not offline:
+            # 原始行、拆分、订单商品、费率及重算通知同事务发布。
+            skus = replace_items(cur,account,[originals[key] for key in records])
+            if rate_skus is None:
+                refresh_rates(cur,account,skus)
+            else:
+                rate_skus.update(skus)
+            affected.update(e[10] for e,_ in records.values() if e[6] in ('Shipment','Refund') and e[10])
+            schedule(cur,account,affected)
+    return received,skipped
 
 
 def import_history(cur, account):
     # 旧表仅作首次历史种子，已从新接口同步的记录不被旧快照覆盖。
     last = total = skipped = 0
     while True:
-        cur.execute("""SELECT f.id,f.raw_json FROM amazon_order_finances f
+        cur.execute("""SELECT f.id,f.transaction_id,f.raw_json FROM amazon_order_finances f
             WHERE f.shop_id=%s AND f.id>%s AND NOT EXISTS (
             SELECT 1 FROM amazon_finance_events e WHERE e.scope_id=%s
             AND e.transaction_id=f.transaction_id COLLATE utf8mb4_bin)
@@ -134,6 +177,9 @@ def import_history(cur, account):
         if not rows:
             return total,skipped
         last = rows[-1]['id']
-        saved,ignored = store(cur,account,[json.loads(r['raw_json']) for r in rows],'history')
+        transactions = [json.loads(r['raw_json']) for r in rows]
+        if any(tx['transactionId']!=r['transaction_id'] for tx,r in zip(transactions,rows)):
+            raise ValueError('旧流水编号与交易原文不一致')
+        saved,ignored = store(cur,account,transactions,'history',offline=True)
         total += saved
         skipped += ignored

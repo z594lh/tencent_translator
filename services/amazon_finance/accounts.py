@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from collections import Counter
+from contextlib import contextmanager
 
 MARKETS = {
     'ATVPDKIKX0DER': ('America/Los_Angeles', 'USD'),
@@ -63,6 +64,34 @@ def accounts(cur):
         scope = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         yield row['id'], row['shop_name'], Account(row['id'],row['shop_name'],row['seller_id'],
             market,row['region'],row['credential_group_id'],scope,zone,currency)
+
+
+def active_account(cur,shop_id):
+    account = next((a for sid,_,a in accounts(cur) if sid==shop_id),None)
+    if not account:
+        raise ValueError('店铺未启用、站点配置缺失或卖家站点重复')
+    return account
+
+
+class FinanceBusy(RuntimeError):
+    pass
+
+
+@contextmanager
+def locked_account(db,cur,shop_id):
+    """定时、离线和人工补采共用单店互斥。拿锁后重新读取店铺，避免使用旧快照。"""
+    key = 'shop_finance_'+str(shop_id)
+    cur.execute('SELECT GET_LOCK(%s,0) acquired',(key,))
+    if not cur.fetchone()['acquired']:
+        raise FinanceBusy('店铺财务正在同步，请稍后重试')
+    try:
+        db.commit()
+        yield active_account(cur,shop_id)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        cur.execute('SELECT RELEASE_LOCK(%s)',(key,))
 
 
 def utc(value):

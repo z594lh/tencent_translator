@@ -19,6 +19,7 @@
 """
 
 from services.inbound.shipping import latest_waybill
+from services.amazon_finance.orders.fees import fee_quote
 import re
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
@@ -156,14 +157,7 @@ def get_commission_rate(cursor, seller_sku: str, shop_id: int = None) -> Tuple[D
     返回 (commission_rate, source)
     """
     try:
-        sql = "SELECT commission_rate, real_commission_rate FROM amazon_product_fees WHERE sku = %s"
-        params = [seller_sku]
-        if shop_id is not None:
-            sql += " AND shop_id = %s"
-            params.append(shop_id)
-        sql += " ORDER BY updated_at DESC LIMIT 1"
-        cursor.execute(sql, tuple(params))
-        row = cursor.fetchone()
+        row = fee_quote(cursor,shop_id,seller_sku)
         if row:
             rate = row.get("real_commission_rate") or row.get("commission_rate")
             if rate is not None:
@@ -181,14 +175,7 @@ def get_fba_fee(cursor, billable_weight_kg, seller_sku: str = None, shop_id: int
     """
     try:
         if seller_sku:
-            sql = "SELECT fba_fee, real_fba_fee FROM amazon_product_fees WHERE sku = %s"
-            params = [seller_sku]
-            if shop_id is not None:
-                sql += " AND shop_id = %s"
-                params.append(shop_id)
-            sql += " ORDER BY updated_at DESC LIMIT 1"
-            cursor.execute(sql, tuple(params))
-            row = cursor.fetchone()
+            row = fee_quote(cursor,shop_id,seller_sku)
             if row:
                 fee = row.get("real_fba_fee") or row.get("fba_fee")
                 if fee is not None:
@@ -300,15 +287,10 @@ def get_unit_costs_with_api(cursor, seller_sku: str, exchange_rate: Decimal,
     result = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
 
     if shop_id is None:
-        result.sources["fee_method"] = "amazon_product_fees (no shop_id)"
+        result.sources["fee_method"] = "default (no shop_id)"
         return result
 
-    cursor.execute("""
-        SELECT real_fba_fee, real_commission_rate, fba_fee, commission_rate
-        FROM amazon_product_fees WHERE sku = %s AND shop_id = %s
-        ORDER BY updated_at DESC LIMIT 1
-    """, (seller_sku, shop_id))
-    fee_row = cursor.fetchone()
+    fee_row = fee_quote(cursor,shop_id,seller_sku)
 
     has_real_fba = fee_row and fee_row.get('real_fba_fee') is not None
     has_real_comm = fee_row and fee_row.get('real_commission_rate') is not None

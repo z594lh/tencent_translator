@@ -11,6 +11,7 @@ load_dotenv(PROJECT_ROOT / '.env', override=True)
 
 from services.cron_tasks.catalog import TASKS
 from services.cron_tasks.execution import execute, ignore_termination_while_running
+from services.cron_tasks.repository import TaskError
 
 
 def main():
@@ -25,6 +26,9 @@ def main():
     ignore_termination_while_running()
     try:
         return execute(args.task, args.run_id, args.instance)
+    except TaskError as exc:
+        print(f'计划任务 {args.task or args.run_id} 未正常结束（TaskError），{exc}，不会自动重试', flush=True)
+        return 1
     except Exception as exc:
         print(f'任务未正常结束（{type(exc).__name__}），请检查执行记录/服务配置；不会自动重试', flush=True)
         return 1

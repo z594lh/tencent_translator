@@ -7,7 +7,7 @@
   - 商品收入：services.selling_prices 统一解析实际商品净额与待成交暂估价
   - 费用及内部成本：原财务明细、费用缓存与 profit_calculator
   - 广告费:                amazon_ad_spend
-  - 退款:                  amazon_refund_records / amazon_order_finances Refund 交易
+  - 退款:                  统一财务账本已释放退款，按原购买日及商品归属
 
 生成策略:
   - 幂等: INSERT ... ON DUPLICATE KEY UPDATE
@@ -33,11 +33,11 @@ from services.mysql_service import get_db_connection
 from services.profit_calculator import (
     get_exchange_rate,
     get_unit_costs,
-    calculate_profit,
 )
 from services.notification_dispatcher import fire
 
 from services import selling_prices
+from services.amazon_finance.orders.fees import fee_quote
 from services.selling_prices import repository as price_repository
 
 
@@ -88,27 +88,6 @@ def _log_generation_end(log_id, status, affected_rows=0, error_message=None):
 # ==================== 1. 经营报表生成 ====================
 
 
-def _check_finances_available(cursor, shop_id, report_date):
-    """
-    检查指定日期的 Finance 数据是否已结算
-
-    简介: 查询 amazon_order_finances 是否存在该日期的 Shipment 交易记录。
-
-    详细:
-      - Amazon 财务结算通常延迟 2-3 天
-      - 有 Shipment 记录 → 可生成 settled 报告
-      - 无记录 → 仅能生成 estimated 报告
-    """
-    cursor.execute(
-        """SELECT 1 FROM amazon_order_finances
-           WHERE shop_id = %s AND DATE(posted_date) = %s
-             AND transaction_type = 'Shipment'
-           LIMIT 1""",
-        (shop_id, report_date),
-    )
-    return cursor.fetchone() is not None
-
-
 def _get_active_shops(cursor, shop_id=None):
     """获取活跃店铺 ID 列表"""
     if shop_id is not None:
@@ -118,27 +97,11 @@ def _get_active_shops(cursor, shop_id=None):
     return [r['id'] for r in cursor.fetchall()]
 
 
-def _get_daily_refund(cursor, sid, report_date):
-    """获取当日退款总额（Finances Refund RELEASED）"""
-    cursor.execute("""
-        SELECT COALESCE(SUM(ABS(f.total_amount)), 0) AS refund_sum
-        FROM amazon_order_finances f
-        JOIN amazon_orders o
-            ON o.amazon_order_id = f.amazon_order_id COLLATE utf8mb4_unicode_ci AND o.shop_id = f.shop_id
-        WHERE o.shop_id = %s AND DATE(o.purchase_date) = %s
-          AND f.transaction_type = 'Refund'
-          AND f.transaction_status = 'RELEASED'
-    """, (sid, report_date))
-    return Decimal(str(cursor.fetchone()['refund_sum'] or 0))
-
-
 def _estimated_selling_fees(cursor, sid, sku, quantity, sales):
     """统一原有未结算FBA/佣金估算，不改变费率优先级或成本公式。"""
     if not quantity:
         return Decimal(0), Decimal(0)
-    cursor.execute("""SELECT fba_fee,commission_rate,real_fba_fee,real_commission_rate
-        FROM amazon_product_fees WHERE shop_id=%s AND sku=%s LIMIT 1""", (sid, sku))
-    row = cursor.fetchone()
+    row = fee_quote(cursor,sid,sku)
     fba = Decimal(str(row['real_fba_fee'] or row['fba_fee'] or 0)) if row else Decimal(0)
     rate = Decimal(str(row['real_commission_rate'] or row['commission_rate'] or '.15')) if row else Decimal('.15')
     return fba * quantity, (sales * rate).quantize(Decimal('.01'))
@@ -166,11 +129,11 @@ def _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced):
         WHERE shop_id=%s AND report_date=%s AND report_type='spCampaigns'""", (sid, report_date))
     ads = Decimal(str(cursor.fetchone()['ad_sum'] or 0))
     has_finance = bool(priced['financial_qty'])
-    refund = _get_daily_refund(cursor, sid, report_date) if has_finance else Decimal(0)
+    refund = sum(priced['refunds'].values(),Decimal(0))
     total_cost = product_cost + headway + fba + commission + ads + refund
     profit = sales - total_cost
     status = ('partial' if priced['unfinished'] else 'settled') if has_finance else 'estimated'
-    if priced['pricing_warnings']['missing_prices']:
+    if priced['pricing_warnings']['missing_prices'] or priced['refunds'].get(None):
         status = 'partial'
     return {'total_sales':sales, 'order_count':priced['order_count'], 'sku_count':len(quantities),
             'total_product_cost':product_cost, 'total_headway':headway, 'total_fba_fees':fba,
@@ -224,283 +187,226 @@ def _upsert_daily_report(cursor, sid, report_date, d):
 
 
 def generate_business_daily(report_date, shop_id=None):
-    """
-    生成单日经营日报
+    """同一店铺、购买日、取价快照和事务生成经营日报与 SKU 利润。"""
+    return _generate_order_reports(report_date, shop_id, business=True)
 
-    简介: 从统一成交价服务取得日收入，按原成本模型生成报表。
 
-    详细:
-      - 收入优先财务商品本金、订单净额，再按当时完整报价/促销快照暂估
-      - 缺少暂估资料时记录缺价并标记部分数据；销售额仅汇总已知金额
-      - 按请求日期重算，不设成交价生效日
-      - 幂等: ON DUPLICATE KEY UPDATE，重复调用安全
-      - settled 模式会覆盖同日的 estimated 数据
+def generate_sku_profit(report_date, shop_id=None):
+    """保留独立 SKU 重算入口，与经营日报使用相同写入逻辑。"""
+    return _generate_order_reports(report_date, shop_id, business=False)
 
-    参数:
-        report_date: 'YYYY-MM-DD'
-        shop_id: None=所有店铺, int=指定店铺
-    """
-    report_type = 'business_daily'
-    period = report_date
 
+def _generate_order_reports(report_date, shop_id, *, business):
     conn = get_db_connection()
+    lock = 'report_business_'+str(report_date)
+    warnings = {}
+    failed_shops = []
+    affected = 0
     try:
         with conn.cursor() as cursor:
-            if shop_id is not None:
-                cursor.execute("SELECT id FROM amazon_shops WHERE id = %s AND status = 1", (shop_id,))
-            else:
-                cursor.execute("SELECT id FROM amazon_shops WHERE status = 1")
-            shops = [r['id'] for r in cursor.fetchall()]
-
-        exchange_rate = None
-        total_affected = 0
-        price_days = {}
-
+            # 例行日报、手动任务和财务修正共用日期锁，防止旧快照后写。
+            cursor.execute("SELECT GET_LOCK(%s,30) acquired", (lock,))
+            if not cursor.fetchone()['acquired']:
+                raise RuntimeError('同日经营报表正在生成')
+            shops = _get_active_shops(cursor, shop_id)
+        conn.commit()
         for sid in shops:
-            log_id = _log_generation_start(report_type, period, sid)
+            logs = {}
             try:
+                if business:
+                    logs['business_daily'] = _log_generation_start('business_daily', report_date, sid)
+                logs['sku_profit'] = _log_generation_start('sku_profit', report_date, sid)
+                counts = {}
                 with conn.cursor() as cursor:
-                    if exchange_rate is None:
-                        exchange_rate = get_exchange_rate(cursor)
-
-                    priced = selling_prices.day_data(sid, report_date)
-                    price_days[sid] = priced
-                    d = _generate_priced_daily(cursor, sid, report_date, exchange_rate, priced)
-                    if d['order_count'] == 0:
-                        cursor.execute("DELETE FROM report_business WHERE shop_id=%s AND report_type='daily' AND report_date=%s", (sid, report_date))
-                        conn.commit()
-                        _log_generation_end(log_id, 'success', cursor.rowcount)
-                        continue
-
-                    _upsert_daily_report(cursor, sid, report_date, d)
-                    total_affected += cursor.rowcount
-
-                conn.commit()
-                if log_id:
-                    _log_generation_end(log_id, 'success', cursor.rowcount)
-            except Exception as e:
-                conn.rollback()
-                if log_id:
-                    _log_generation_end(log_id, 'failed', 0, str(e)[:500])
-                raise
-
-        # 日报完成后同步生成 SKU 利润
-        generate_sku_profit(report_date, shop_id, _price_days=price_days)
-
-        return {"status": "success" if price_days else "skipped", "affected_rows": total_affected,
-                "shops_processed": len(price_days),
-                "pricing_warnings": {sid: priced['pricing_warnings'] for sid, priced in price_days.items()}}
-    finally:
-        conn.close()
-
-
-# ==================== 2. SKU 利润表生成 ====================
-
-def generate_sku_profit(report_date, shop_id=None, *, _price_days=None):
-    """
-    按 ASIN/SKU 生成单日利润数据
-
-    简介: 从 amazon_orders + profit_calculator 计算每个 SKU 的单日营收/成本/利润。
-
-    详细:
-      - 逐 SKU 计算：销售额、销量、采购成本、FBA费、佣金、头程、广告费、退款
-      - 统一成本入口: profit_calculator.get_unit_costs + calculate_profit
-      - 幂等: ON DUPLICATE KEY UPDATE
-
-    参数:
-        report_date: 'YYYY-MM-DD'
-        shop_id:     None=所有店铺
-    """
-    report_type = 'sku_profit'
-    period = report_date
-
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            if shop_id is not None:
-                cursor.execute("SELECT id FROM amazon_shops WHERE id = %s AND status = 1", (shop_id,))
-            else:
-                cursor.execute("SELECT id FROM amazon_shops WHERE status = 1")
-            shops = [r['id'] for r in cursor.fetchall()]
-
-        exchange_rate = None
-        total_affected = 0
-
-        for sid in shops:
-            log_id = _log_generation_start(report_type, period, sid)
-            try:
-                with conn.cursor() as cursor:
-                    if exchange_rate is None:
-                        exchange_rate = get_exchange_rate(cursor)
-
-                    if _price_days is not None and sid not in _price_days:
-                        conn.rollback()
-                        _log_generation_end(log_id, 'success', 0)
-                        continue
-                    priced = _price_days[sid] if _price_days is not None else selling_prices.day_data(sid, report_date)
-                    sku_settled_qty = priced['financial_qty']
-                    sku_sales_from_finance = priced['financial_sales']
-                    sku_fees = priced['fees']
-                    unsettled_sales_map = priced['unfinished']
-
-                    # 1. 获取该店铺所有活跃产品（SKU 全集）
-                    cursor.execute("SELECT asin, seller_sku AS sku, product_name FROM products WHERE status=1 AND asin IS NOT NULL AND asin != ''")
-                    all_products = cursor.fetchall()
-                    known = {r['sku']:r for r in all_products}
-                    if len(known) != len(all_products):
-                        raise selling_prices.PriceUnavailable('duplicate_report_product_sku')
-                    for line, _, _ in priced['results']:
-                        sku = line['seller_sku']
-                        if sku in known and known[sku]['asin'] != line['asin']:
-                            raise selling_prices.PriceUnavailable('report_product_asin_mismatch')
-                        if sku not in known:
-                            product = {'sku':sku, 'asin':line['asin'], 'product_name':''}
-                            known[sku] = product
-                            all_products.append(product)
-
-                    # 3. 预聚合广告数据（按 advertised_asin，含花费/归因销售额/归因订单数）
-                    cursor.execute("""
-                        SELECT advertised_asin AS asin,
-                               COALESCE(SUM(cost), 0) AS ad_cost,
-                               COALESCE(SUM(sales_7d), 0) AS ad_sales,
-                               COALESCE(SUM(purchases_7d), 0) AS ad_orders
-                        FROM amazon_ads_raw_reports
-                        WHERE shop_id = %s AND report_date = %s AND report_type = 'spAdvertisedProduct'
-                        GROUP BY advertised_asin
-                    """, (sid, report_date))
-                    ad_map = {}
-                    for r in cursor.fetchall():
-                        ad_map[r['asin']] = {
-                            'ad_cost': float(r['ad_cost'] or 0),
-                            'ad_sales': float(r['ad_sales'] or 0),
-                            'ad_orders': int(r['ad_orders'] or 0),
-                        }
-
-                    # 3b. 日退款总额（公共函数）
-                    refund_total = _get_daily_refund(cursor, sid, report_date)
-
-                    # 3c. 日费用总计（与 report_business 完全同源），用于按销售额比例分配到 SKU
-                    daily_total_sales = Decimal(str(sum(sku_sales_from_finance.values())))
-                    daily_total_sales += Decimal(str(sum(u['sales'] for u in unsettled_sales_map.values())))
-
-                    # 4. 遍历所有产品，写入 sku_profit（每天每个 SKU 一条）
-                    for prod in all_products:
-                        asin = prod['asin'] or ''
-                        sku = prod['sku'] or ''
-                        product_name = prod.get('product_name') or ''
-                        if not asin or not sku:
-                            continue
-
-                        # 销售数据 — 统一成交价入口，按SKU取实际及暂估商品净额
-                        unsettled = unsettled_sales_map.get(sku, {'qty': 0, 'fee_estimate_qty': 0, 'sales': 0.0})
-                        unsettled_qty = unsettled['qty']
-                        unsettled_sales_amount = Decimal(str(unsettled['sales']))
-
-                        fin_sales = sku_sales_from_finance.get(sku, 0)
-                        sales_amount = Decimal(str(fin_sales)) + unsettled_sales_amount
-
-                        # 总销量用 SKU 维度（与 fba_fees/platform_fees/sales_amount 口径一致）
-                        total_qty = sku_settled_qty.get(sku, 0) + unsettled_qty
-
-                        priced_qty = total_qty - priced['pricing_warnings']['missing_prices'].get(sku, 0)
-                        avg_price = sales_amount / priced_qty if priced_qty > 0 else Decimal(0)
-
-                        # 广告数据
-                        ad_data = ad_map.get(asin, {})
-                        ad_cost = Decimal(str(ad_data.get('ad_cost', 0)))
-                        ad_sales = Decimal(str(ad_data.get('ad_sales', 0)))
-                        ad_orders = int(ad_data.get('ad_orders', 0))
-                        ad_acos = (ad_cost / ad_sales) if ad_sales > 0 else Decimal('0')
-
-                        # 成本
-                        unit_costs = get_unit_costs(cursor, sku, exchange_rate, shop_id=sid)
-                        if not product_name:
-                            product_name = unit_costs.product_name or ''
-
-                        # FBA + 佣金 = Finances 已结算真实费用 + amazon_product_fees 未结算估算
-                        #   与 report_business 口径完全一致
-                        fin_fba = Decimal(str(sku_fees.get(sku, {}).get('fba', 0)))
-                        fin_comm = Decimal(str(sku_fees.get(sku, {}).get('commission', 0)))
-                        if unsettled_qty > 0:
-                            extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, unsettled['fee_estimate_qty'], unsettled_sales_amount)
-                            fba_fees = fin_fba + extra_fba
-                            platform_fees = fin_comm + extra_commission
-                        elif fin_fba > 0 or fin_comm > 0:
-                            fba_fees = fin_fba
-                            platform_fees = fin_comm
-                        elif (fee_qty := total_qty - priced['financial_free_replacements'].get(sku, 0)) > 0:
-                            profit_all = calculate_profit(sales_amount, fee_qty, unit_costs, Decimal('0'), Decimal('0'))
-                            fba_fees = profit_all.fba_fees
-                            platform_fees = profit_all.commission
+                    priced = selling_prices.day_data(sid, report_date, connection=conn)
+                    warnings[sid] = priced['pricing_warnings']
+                    rate = get_exchange_rate(cursor)
+                    if business:
+                        if priced['order_count']:
+                            daily = _generate_priced_daily(cursor, sid, report_date, rate, priced)
+                            _upsert_daily_report(cursor, sid, report_date, daily)
                         else:
-                            fba_fees = Decimal('0')
-                            platform_fees = Decimal('0')
-
-                        # 退款 — 每日总额按销售额比例分配（与 report_business 口径一致）
-                        if daily_total_sales > 0 and refund_total > 0:
-                            refund_amount = (refund_total * sales_amount / daily_total_sales).quantize(Decimal('0.01'))
-                        else:
-                            refund_amount = Decimal('0')
-
-                        # 产品成本 + 头程 — 使用精确单件成本 × 销量（SKU维度）
-                        product_cost = (unit_costs.purchase_cost_usd * total_qty).quantize(Decimal('0.01'))
-                        headway_cost = (unit_costs.headway_cost_usd * total_qty).quantize(Decimal('0.01'))
-                        total_cost = product_cost + headway_cost + fba_fees + platform_fees + ad_cost + refund_amount
-                        gross_profit = sales_amount - total_cost
-                        net_profit = gross_profit
-                        profit_margin = (net_profit / sales_amount) if sales_amount > 0 else Decimal('0')
-                        other_fees = Decimal('0')
-
-                        cursor.execute("""
-                            INSERT INTO sku_profit (
-                                shop_id, asin, sku, product_name, report_date,
-                                sales_qty, sales_amount, avg_selling_price,
-                                product_cost, fba_fees, ad_cost, headway_cost, platform_fees,
-                                refund_amount, other_fees,
-                                gross_profit, net_profit, profit_margin,
-                                ad_sales, ad_orders, ad_acos
-                            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                            ON DUPLICATE KEY UPDATE
-                                sales_qty = VALUES(sales_qty),
-                                sales_amount = VALUES(sales_amount),
-                                avg_selling_price = VALUES(avg_selling_price),
-                                product_cost = VALUES(product_cost),
-                                fba_fees = VALUES(fba_fees),
-                                ad_cost = VALUES(ad_cost),
-                                headway_cost = VALUES(headway_cost),
-                                platform_fees = VALUES(platform_fees),
-                                refund_amount = VALUES(refund_amount),
-                                other_fees = VALUES(other_fees),
-                                gross_profit = VALUES(gross_profit),
-                                net_profit = VALUES(net_profit),
-                                profit_margin = VALUES(profit_margin),
-                                ad_sales = VALUES(ad_sales),
-                                ad_orders = VALUES(ad_orders),
-                                ad_acos = VALUES(ad_acos),
-                                updated_at = NOW()
-                        """, (
-                            sid, asin, sku, product_name, report_date,
-                            total_qty, float(sales_amount), float(avg_price),
-                            float(product_cost), float(fba_fees), float(ad_cost),
-                            float(headway_cost), float(platform_fees),
-                            float(refund_amount), float(other_fees),
-                            float(gross_profit), float(net_profit), float(profit_margin),
-                            float(ad_sales), ad_orders, float(ad_acos)
-                        ))
-                        total_affected += 1
-
+                            cursor.execute("""DELETE FROM report_business
+                                WHERE shop_id=%s AND report_type='daily' AND report_date=%s""", (sid, report_date))
+                        counts['business_daily'] = cursor.rowcount
+                    counts['sku_profit'] = _write_sku_profit(cursor, sid, report_date, rate, priced)
                 conn.commit()
-                if log_id:
-                    _log_generation_end(log_id, 'success', total_affected)
-            except Exception as e:
+                affected += counts['business_daily' if business else 'sku_profit']
+            except Exception as exc:
                 conn.rollback()
+                for log_id in logs.values():
+                    if log_id:
+                        _log_generation_end(log_id, 'failed', 0, str(exc)[:500])
+                if len(shops)==1:
+                    raise
+                # 单店资料异常不能中断其他店。整批仍向调度器报告失败。
+                failed_shops.append(f'{sid} ({type(exc).__name__})')
+                continue
+            for name, log_id in logs.items():
                 if log_id:
-                    _log_generation_end(log_id, 'failed', 0, str(e)[:500])
-                raise
-
-        return {"status": "success", "affected_rows": total_affected, "shops_processed": len(shops)}
+                    _log_generation_end(log_id, 'success', counts[name])
+        if failed_shops:
+            raise RuntimeError('部分店铺报表生成失败，详见报表日志 '+', '.join(failed_shops))
+        return {"status": "success" if warnings else "skipped", "affected_rows": affected,
+                "shops_processed": len(warnings), "pricing_warnings": warnings}
     finally:
-        conn.close()
+        try:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT RELEASE_LOCK(%s)", (lock,))
+        finally:
+            conn.close()
+
+
+def _write_sku_profit(cursor, sid, report_date, exchange_rate, priced):
+    """使用调用方的取价与事务。店铺级退款差额不得按销售额摊回无关 SKU。"""
+    total_affected = 0
+    sku_settled_qty = priced['financial_qty']
+    sku_sales_from_finance = priced['financial_sales']
+    sku_fees = priced['fees']
+    unsettled_sales_map = priced['unfinished']
+
+    # 产品档案为全局表，订单归属以本店实际商品为准。
+    cursor.execute("SELECT asin, seller_sku AS sku, product_name FROM products WHERE status=1 AND asin IS NOT NULL AND asin != ''")
+    all_products = list(cursor.fetchall())
+    known = {r['sku']:r for r in all_products}
+    if len(known) != len(all_products):
+        raise selling_prices.PriceUnavailable('duplicate_report_product_sku')
+    for line, _, _ in priced['results']:
+        sku = line['seller_sku']
+        if not sku or not line['asin']:
+            raise selling_prices.PriceUnavailable('report_order_product_missing')
+        if sku in known and known[sku]['asin'] != line['asin']:
+            raise selling_prices.PriceUnavailable('report_product_asin_mismatch')
+        if sku not in known:
+            product = {'sku':sku, 'asin':line['asin'], 'product_name':''}
+            known[sku] = product
+            all_products.append(product)
+
+    # sku_profit 的唯一键为店铺、ASIN、日期，不能让另一店的无销量 SKU 覆盖本店行。
+    sold = set(sku_settled_qty) | set(unsettled_sales_map)
+    by_asin = {}
+    for product in all_products:
+        asin = product['asin']
+        previous = by_asin.get(asin)
+        if previous and previous['sku'] in sold and product['sku'] in sold:
+            raise selling_prices.PriceUnavailable('multiple_sold_skus_for_report_asin')
+        if not previous or product['sku'] in sold:
+            by_asin[asin] = product
+
+    # 预聚合广告数据（按 advertised_asin，含花费/归因销售额/归因订单数）
+    cursor.execute("""
+        SELECT advertised_asin AS asin,
+               COALESCE(SUM(cost), 0) AS ad_cost,
+               COALESCE(SUM(sales_7d), 0) AS ad_sales,
+               COALESCE(SUM(purchases_7d), 0) AS ad_orders
+        FROM amazon_ads_raw_reports
+        WHERE shop_id = %s AND report_date = %s AND report_type = 'spAdvertisedProduct'
+        GROUP BY advertised_asin
+    """, (sid, report_date))
+    ad_map = {}
+    for r in cursor.fetchall():
+        ad_map[r['asin']] = {
+            'ad_cost': float(r['ad_cost'] or 0),
+            'ad_sales': float(r['ad_sales'] or 0),
+            'ad_orders': int(r['ad_orders'] or 0),
+        }
+
+    for prod in by_asin.values():
+        asin = prod['asin'] or ''
+        sku = prod['sku'] or ''
+        product_name = prod.get('product_name') or ''
+        if not asin or not sku:
+            continue
+
+        # 销售数据 — 统一成交价入口，按SKU取实际及暂估商品净额
+        unsettled = unsettled_sales_map.get(sku, {'qty': 0, 'fee_estimate_qty': 0, 'sales': 0.0})
+        unsettled_qty = unsettled['qty']
+        unsettled_sales_amount = Decimal(str(unsettled['sales']))
+
+        fin_sales = sku_sales_from_finance.get(sku, 0)
+        sales_amount = Decimal(str(fin_sales)) + unsettled_sales_amount
+
+        # 总销量用 SKU 维度（与 fba_fees/platform_fees/sales_amount 口径一致）
+        total_qty = sku_settled_qty.get(sku, 0) + unsettled_qty
+
+        priced_qty = total_qty - priced['pricing_warnings']['missing_prices'].get(sku, 0)
+        avg_price = sales_amount / priced_qty if priced_qty > 0 else Decimal(0)
+
+        # 广告数据
+        ad_data = ad_map.get(asin, {})
+        ad_cost = Decimal(str(ad_data.get('ad_cost', 0)))
+        ad_sales = Decimal(str(ad_data.get('ad_sales', 0)))
+        ad_orders = int(ad_data.get('ad_orders', 0))
+        ad_acos = (ad_cost / ad_sales) if ad_sales > 0 else Decimal('0')
+
+        # 成本
+        unit_costs = get_unit_costs(cursor, sku, exchange_rate, shop_id=sid)
+        if not product_name:
+            product_name = unit_costs.product_name or ''
+
+        # FBA + 佣金 = Finances 已结算真实费用 + amazon_product_fees 未结算估算
+        #   与 report_business 口径完全一致
+        fin_fba = Decimal(str(sku_fees.get(sku, {}).get('fba', 0)))
+        fin_comm = Decimal(str(sku_fees.get(sku, {}).get('commission', 0)))
+        if unsettled_qty > 0:
+            extra_fba, extra_commission = _estimated_selling_fees(cursor, sid, sku, unsettled['fee_estimate_qty'], unsettled_sales_amount)
+            fba_fees = fin_fba + extra_fba
+            platform_fees = fin_comm + extra_commission
+        else:
+            # 已确认的零费用不再按报价二次估算。
+            fba_fees,platform_fees = fin_fba,fin_comm
+
+        refund_amount = priced['refunds'].get(sku,Decimal(0))
+
+        # 产品成本 + 头程 — 使用精确单件成本 × 销量（SKU维度）
+        product_cost = (unit_costs.purchase_cost_usd * total_qty).quantize(Decimal('0.01'))
+        headway_cost = (unit_costs.headway_cost_usd * total_qty).quantize(Decimal('0.01'))
+        total_cost = product_cost + headway_cost + fba_fees + platform_fees + ad_cost + refund_amount
+        gross_profit = sales_amount - total_cost
+        net_profit = gross_profit
+        profit_margin = (net_profit / sales_amount) if sales_amount > 0 else Decimal('0')
+        other_fees = Decimal('0')
+
+        cursor.execute("""
+            INSERT INTO sku_profit (
+                shop_id, asin, sku, product_name, report_date,
+                sales_qty, sales_amount, avg_selling_price,
+                product_cost, fba_fees, ad_cost, headway_cost, platform_fees,
+                refund_amount, other_fees,
+                gross_profit, net_profit, profit_margin,
+                ad_sales, ad_orders, ad_acos
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            ON DUPLICATE KEY UPDATE
+                sku = VALUES(sku),
+                product_name = VALUES(product_name),
+                sales_qty = VALUES(sales_qty),
+                sales_amount = VALUES(sales_amount),
+                avg_selling_price = VALUES(avg_selling_price),
+                product_cost = VALUES(product_cost),
+                fba_fees = VALUES(fba_fees),
+                ad_cost = VALUES(ad_cost),
+                headway_cost = VALUES(headway_cost),
+                platform_fees = VALUES(platform_fees),
+                refund_amount = VALUES(refund_amount),
+                other_fees = VALUES(other_fees),
+                gross_profit = VALUES(gross_profit),
+                net_profit = VALUES(net_profit),
+                profit_margin = VALUES(profit_margin),
+                ad_sales = VALUES(ad_sales),
+                ad_orders = VALUES(ad_orders),
+                ad_acos = VALUES(ad_acos),
+                updated_at = NOW()
+        """, (
+            sid, asin, sku, product_name, report_date,
+            total_qty, float(sales_amount), float(avg_price),
+            float(product_cost), float(fba_fees), float(ad_cost),
+            float(headway_cost), float(platform_fees),
+            float(refund_amount), float(other_fees),
+            float(gross_profit), float(net_profit), float(profit_margin),
+            float(ad_sales), ad_orders, float(ad_acos)
+        ))
+        total_affected += 1
+    return total_affected
 
 
 # ==================== 2.5 SKU 销售数据汇总 ====================

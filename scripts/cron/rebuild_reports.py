@@ -18,6 +18,7 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 from datetime import datetime
 from scripts.cron import _now_str
 from services.mysql_service import get_db_connection
+from services.amazon_finance.report_queue import consume
 from services.report_generator import generate_business_daily, generate_advertising_daily
 
 
@@ -28,10 +29,7 @@ def run():
             c.execute("SELECT id, report_date, task_type FROM report_rebuild_tasks WHERE status = 0 ORDER BY id")
             tasks = c.fetchall()
 
-        if not tasks:
-            print(f"[{_now_str()}] [Rebuild] no pending tasks")
-            return
-
+        failed = False
         print(f"[{_now_str()}] [Rebuild] {len(tasks)} pending tasks")
         for task in tasks:
             report_date = str(task['report_date'])
@@ -47,6 +45,7 @@ def run():
                 conn.commit()
                 print("OK")
             except Exception as e:
+                failed = True
                 print(f"FAIL: {e}")
                 try:
                     with conn.cursor() as c:
@@ -54,9 +53,12 @@ def run():
                     conn.commit()
                 except:
                     pass
+        conn.commit()
+        pending_failures = consume(conn, generate_business_daily)
+        return int(failed or bool(pending_failures))
     finally:
         conn.close()
 
 
 if __name__ == '__main__':
-    run()
+    sys.exit(run())
