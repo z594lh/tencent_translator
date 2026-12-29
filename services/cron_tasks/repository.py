@@ -5,6 +5,7 @@ import uuid
 
 from core.database import get_db_connection
 from services.cron_tasks.locking import host_identity
+from services.incident_center import report
 
 ACTIVE = ('pending', 'running', 'unknown')
 
@@ -180,6 +181,10 @@ def finish(run_id, status, summary, exit_code=None):
         cursor.execute('UPDATE cron_task_runs SET status=%s,summary=%s,exit_code=%s,finished_at=%s WHERE id=%s',
                        (status, summary[:500], exit_code, datetime.utcnow(), run_id))
         _release(cursor, row)
+    if status in ('failed','interrupted','expired'):
+        report('cron', status, '计划任务未正常完成 · ' + row['task_id'], task=row['task_id'],
+               feature=row['task_id'], run_id=run_id, exit_code=exit_code,
+               level='critical' if status=='interrupted' else 'warning')
 
 
 def run_heartbeat(run_id, pid):

@@ -1,5 +1,6 @@
 """同会话只保留一份压缩待办，摘要调用的不可变凭据仍在摘要表。"""
 from services.ai import database
+from services.incident_center import report
 from core.validation import DomainError, positive_id
 
 
@@ -54,3 +55,5 @@ def finish(job,state,delay=0):
             requested_by=NULL,retry_summary_id=NULL,pending=0,
             available_at=DATE_ADD(UTC_TIMESTAMP(3),INTERVAL %s SECOND),updated_at=UTC_TIMESTAMP(3)
             WHERE conversation_id=%s AND state='running'""",(state,delay,job['conversation_id']))
+    if state in ('unknown','failed'):
+        report('ai','memory_failed','AI 会话摘要未完成',status=state,job_id=job.get('source_task_id'))

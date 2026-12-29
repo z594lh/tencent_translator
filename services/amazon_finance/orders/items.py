@@ -7,7 +7,7 @@ COLUMNS = ('scope_id','transaction_id','item_no','shipment_id','order_item_id','
            'item_amount','sales','price_issue','zero_replacement','fba','commission','charges')
 
 
-def financial_amount(item, currency):
+def financial_amount(item, currency, *, diagnostic=None):
     """仅取商品本金净额和独立商品优惠，不扣FBA/佣金、运费或税。"""
     amount=None;extra=Decimal(0)
     for part in item.get('breakdowns',[]) or []:
@@ -30,6 +30,8 @@ def financial_amount(item, currency):
                 if name in ('ShippingDiscount','ShippingDiscountTax','PromotionDiscountTax'):continue
                 # OurPriceDiscount 是带符号的商品优惠，只计子项，不再叠加父金额或订单优惠。
                 if name not in ('OurPriceDiscount','PrincipalDiscount','PromotionDiscount','ItemPromotionDiscount','ItemDiscount'):
+                    if diagnostic is not None and isinstance(name,str) and name.isascii() and name.isidentifier():
+                        diagnostic['adjustment'] = name[:64]
                     return None,'unknown_promotion_adjustment'
                 value=number(v.get('currencyAmount'))
                 if v.get('currencyCode')!=currency or value is None:return None,'financial_discount_invalid'
@@ -38,7 +40,7 @@ def financial_amount(item, currency):
     return amount+extra,None
 
 
-def project(scope,tx):
+def project(scope,tx, *, diagnostics=None):
     kind = tx['transactionType']
     if kind not in ('Shipment','Refund'):
         return []
@@ -64,7 +66,8 @@ def project(scope,tx):
             if obj.get('currencyCode') not in (None,currency):
                 raise ValueError('订单商品币种与交易不一致')
             nodes.extend(node.get('breakdowns') or [])
-        sales,issue = financial_amount(item,currency) if kind=='Shipment' else (None,None)
+        detail = diagnostics.setdefault(index,{}) if diagnostics is not None else None
+        sales,issue = financial_amount(item,currency,diagnostic=detail) if kind=='Shipment' else (None,None)
         zero = not item.get('breakdowns') and amount==0
         charges,fba,commission = extract_fees_from_items([item]) if kind=='Shipment' else (None,None,None)
         rows.append((scope,tx['transactionId'],index,shipment,ids.get('ORDER_ITEM_ID'),ctx.get('sku'),

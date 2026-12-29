@@ -169,6 +169,8 @@ def assemble(lines, finance_rows, estimate):
             matched_qty[identity] = matched_qty.get(identity, 0) + qty
             replacement = _free_fba_replacement(line)
             result = resolve(projected=item, quantity=qty, currency='USD', free_fba_replacement=replacement)
+            if item.get('adjustment'):
+                result['evidence']['adjustment'] = item['adjustment']
             if equivalent:
                 result['evidence']['match_basis'] = 'equivalent_lines_by_quantity'
             if replacement and result['line_amount'] == 0:

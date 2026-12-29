@@ -5,6 +5,7 @@ import uuid
 import shutil
 from datetime import datetime, timedelta
 from core.database import get_db_connection
+from services.incident_center import report
 
 
 # 箱唛整理任务输出目录配置
@@ -57,6 +58,8 @@ def _update_task(task_id, status=None, progress=None, message=None, result_path=
             conn.commit()
     finally:
         conn.close()
+    if status == 'failed':
+        report('files','label_failed','箱唛任务失败',job_id=task_id)
 
 
 def _get_task(task_id):

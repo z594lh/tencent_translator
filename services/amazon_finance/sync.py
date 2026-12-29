@@ -5,7 +5,8 @@ import io
 import time
 
 from core.database import get_db_connection
-from .accounts import accounts,locked_account
+from services.incident_center.business import sync_result
+from .accounts import accounts,locked_account,FinanceBusy
 from .client import FinanceClient,REPORT_TYPE
 from .daily import InconsistentLedger
 from .daily_build import rebuild
@@ -30,9 +31,12 @@ def sync_account(db,a,*,offline=None,backfill=False,rebuild_daily=False):
         try:
             action()
             db.commit()
+            sync_result('finance',name,'财务同步未完成',a.id,False,market=a.market,scope=a.scope)
             print(f'店铺 {a.id} {name} 完成',flush=True)
         except Exception as exc:
             db.rollback()
+            sync_result('finance',name,'财务同步未完成 · '+name,a.id,True,market=a.market,scope=a.scope,
+                        level='critical',error=exc)
             status = getattr(getattr(exc,'response',None),'status_code','')
             msg = f'{type(exc).__name__} {status}，未完整同步，请重试'
             if isinstance(exc,InconsistentLedger):
@@ -147,14 +151,23 @@ def sync(*,offline=None,backfill=False,shop_id=None,rebuild_daily=False):
                 if shop_id is not None and sid!=shop_id:
                     continue
                 if not a:
+                    sync_result('finance','scope','财务店铺身份缺失或重复',sid,True,level='critical')
                     print(f'店铺 {sid} 站点配置缺失或重复，跳过')
                     failed = True
                     continue
                 try:
                     with locked_account(db,cur,sid) as current:
-                        if sync_account(db,current,offline=offline,backfill=backfill,rebuild_daily=rebuild_daily):
-                            failed = True
+                        failures = sync_account(db,current,offline=offline,backfill=backfill,rebuild_daily=rebuild_daily)
+                    if failures:
+                        failed = True
+                    sync_result('finance','scope','财务店铺身份缺失或重复',sid,False)
+                    if not failures and not offline and not rebuild_daily:
+                        sync_result('finance','account','财务账户同步中断',sid,False,
+                                    market=current.market,scope=current.scope)
                 except Exception as exc:
+                    if not isinstance(exc,FinanceBusy):
+                        sync_result('finance','account','财务账户同步中断',sid,True,error=exc,level='critical',
+                                    market=a.market,scope=a.scope)
                     failed = True
                     print(f'店铺 {sid} 财务同步异常 {type(exc).__name__}',flush=True)
     finally:

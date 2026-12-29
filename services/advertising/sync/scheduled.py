@@ -1,5 +1,6 @@
 """广告全量同步，供定时任务和全店手动操作调用。"""
 import time
+from services.incident_center.business import ads_result, sync_result
 from services.shops.clients import get_ads_api_client
 from services.shops.repository import get_all_active_shops
 from services.advertising.sync import service
@@ -21,6 +22,7 @@ def sync_shop_entities(shop_id):
     try:
         client = get_ads_api_client(shop_id)
     except Exception as e:
+        sync_result('ads','client','广告账户初始化失败',shop_id,True,error=e)
         result["error"] = str(e)
         return result
 
@@ -29,7 +31,10 @@ def sync_shop_entities(shop_id):
         ctx['profile_id'] = client.profile_id
         datasets = service.fetch_snapshot(client, ctx, scheduled=True)
         result.update(service.save_snapshot(ctx, datasets, scheduled=True))
-    except Exception:
+        sync_result('ads','client','广告账户初始化失败',shop_id,False)
+        ads_result(client,shop_id,'entities','广告实体同步失败',bool(result.get('error')))
+    except Exception as exc:
+        ads_result(client,shop_id,'entities','广告实体同步失败',True,error=exc)
         result["error"] = "广告实体同步失败，已回滚本批数据，请稍后重试"
 
     return result

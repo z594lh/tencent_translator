@@ -129,7 +129,8 @@ def execute(task_id=None, run_id=None, instance=None):
         # 不使用Shell，不继承worker单实例锁；资源锁必须由实际脚本继承。
         child = subprocess.Popen(argv, cwd=str(catalog.ROOT), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False,
-                                 pass_fds=(lock.fd,), start_new_session=True)
+                                 pass_fds=(lock.fd,), start_new_session=True,
+                                 env={**os.environ, 'ERP_CRON_RUN_ID': str(run_id)})
         repo.run_heartbeat(run_id, child.pid)
         selector = selectors.DefaultSelector()
         selector.register(child.stdout, selectors.EVENT_READ)

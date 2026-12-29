@@ -4,6 +4,7 @@ from datetime import timedelta, timezone
 from services.permissions import operators as operator_accounts
 from core.validation import DomainError, positive_id
 from services.ai.tasks import chat_tasks
+from services.incident_center.business import ai_failure
 from services.ai.tasks.schedule import clock, BJ, SOURCE_ZONE
 from services.ai.conversations import conversation_queries, conversation_store
 from services.ai_operations import daily_runner, managed_store
@@ -25,6 +26,8 @@ def consume(task,*,stopping):
         cur.execute('''UPDATE ai_tasks SET status=%s,phase=%s,message=%s,plan_id=%s,
             completed_at=UTC_TIMESTAMP(3),lease_until=NULL WHERE id=%s''',
             (status,status,result['message'],result['plan_id'],task['id']))
+    if result['status'] in ('failed','partial','unknown'):
+        ai_failure(task,result['status'])
 
 
 def enqueue(managed_id,actor=None,source='manual',now=None):
@@ -79,6 +82,7 @@ def run_due(now=None):
             results.append({'id':row['run']['id'],'task_id':row['task']['id'] if row['task'] else None,
                             'status':row['run']['status'],'reused':row['reused']})
         except DomainError as error:
+            ai_failure({'task_type':'daily','managed_id':managed_id},'enqueue_failed',error=error)
             results.append({'managed_id':str(managed_id),'status':'enqueue_failed','message':str(error),'reused':False})
     return {'status':'enqueued','message':'仅登记每日队列，不代表分析执行已完成','runtime_mode':'real','processed':len(results),
             'failed':sum(r['status']=='enqueue_failed' for r in results),'runs':results}

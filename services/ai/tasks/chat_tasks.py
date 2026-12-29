@@ -1,5 +1,6 @@
 """共享AI持久队列：人工分析、每日优化、确认执行按同ASIN先后串行。"""
 from services.ai.tasks.lease import fence, require_running
+from services.incident_center.business import ai_failure
 from services.ai import database
 from services.ai.workspace import run_ledger
 import json
@@ -136,10 +137,20 @@ def fail(task,code,note,usage=None):
             completed_at=UTC_TIMESTAMP(3),lease_until=NULL WHERE id=%s''',
             (state,state,code,note[:500],dumps(usage) if usage else None,task['id']))
         run_ledger.failed(cur,task,note)
+    if state != 'cancelled':
+        ai_failure(task,code)
 
 
 def claim(personal=None):
     """回收中断任务并领取一项；只要登记过模型请求就标未知，绝不自动重放收费请求。"""
+    interrupted = []
+    task = _claim(personal, interrupted)
+    for old in interrupted:
+        ai_failure(old, 'unknown')
+    return task
+
+
+def _claim(personal, interrupted):
     with database.transaction(True) as cur:
         cur.execute("SELECT * FROM ai_tasks WHERE status='running' AND lease_until<UTC_TIMESTAMP(3) FOR UPDATE")
         for old in cur.fetchall():
@@ -155,6 +166,7 @@ def claim(personal=None):
                 sent=bool(cur.fetchone())
             sent=sent or old.get('plan_id') is not None or old.get('task_type')=='execute'
             if sent:
+                interrupted.append(old)
                 cur.execute("UPDATE ai_plans SET status='unknown',error_code='task_interrupted',message='消费者中断，请核对原请求和实际执行记录，不自动重放',completed_at=UTC_TIMESTAMP(3) WHERE (task_id=%s OR id=%s) AND status='generating'",(old['id'],old.get('plan_id')))
             cur.execute('''UPDATE ai_tasks SET status=%s,phase=%s,owner_token=NULL,lease_until=NULL,
                 message=%s,error_code=%s,completed_at=IF(%s,UTC_TIMESTAMP(3),NULL) WHERE id=%s''',

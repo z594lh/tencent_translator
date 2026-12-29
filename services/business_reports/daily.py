@@ -8,6 +8,7 @@ from services.business_reports import calendar, checks
 from services.amazon_finance.orders.fees import fee_quote
 from services.business_reports.repository import _log_generation_start, _log_generation_end, _get_active_shops
 from services.business_reports.sku_profit import _write_sku_profit
+from services.incident_center.business import report_day, sync_result
 
 
 def _estimated_selling_fees(cursor, sid, sku, quantity, sales):
@@ -113,7 +114,7 @@ def generate_sku_profit(report_date, shop_id=None):
     return _generate_order_reports(report_date, shop_id, business=False)
 
 
-def write_order_day(conn, cursor, sid, report_date):
+def write_order_day(conn, cursor, sid, report_date, *, observation=None):
     """单店单日核算，不提交。常规任务与停写期间离线重建共用。"""
     priced = selling_prices.day_data(sid, report_date, connection=conn)
     counts = {}
@@ -133,6 +134,8 @@ def write_order_day(conn, cursor, sid, report_date):
     checks.save(cursor, report_date, priced, daily)
     counts['sku_profit'] = _write_sku_profit(cursor, sid, report_date, costs_for, priced)
     checks.validate_skus(cursor,sid,report_date,daily,priced['refunds'].get(None,0))
+    if observation is not None:
+        observation.update(priced)
     return counts, priced['pricing_warnings']
 
 
@@ -158,12 +161,17 @@ def _generate_order_reports(report_date, shop_id, *, business):
                 logs['business_daily'] = _log_generation_start('business_daily', report_date, sid)
                 logs['sku_profit'] = _log_generation_start('sku_profit', report_date, sid)
                 with conn.cursor() as cursor:
-                    counts, warnings[sid] = write_order_day(conn, cursor, sid, report_date)
+                    observation = {}
+                    counts, warnings[sid] = write_order_day(conn, cursor, sid, report_date, observation=observation)
                 conn.commit()
+                report_day(sid, report_date, observation)
+                sync_result('reports','daily_failed','经营日报核算失败',sid,False,ref=str(report_date))
                 affected += counts['business_daily' if business else 'sku_profit']
                 sku_affected += counts['sku_profit']
             except Exception as exc:
                 conn.rollback()
+                sync_result('reports','daily_failed','经营日报核算失败',sid,True,ref=str(report_date),
+                            error=exc,day=report_date,level='critical')
                 for log_id in logs.values():
                     if log_id:
                         _log_generation_end(log_id, 'failed', 0, str(exc)[:500])

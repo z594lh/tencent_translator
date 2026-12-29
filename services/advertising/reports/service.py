@@ -1,5 +1,6 @@
 """广告报告申请、下载和入库调度。"""
 from services.business_reports.calendar import closed_day
+from services.incident_center.business import ads_reports, ads_result
 from services.advertising.reports import provenance
 from services.advertising.reports.repository import _cache_get_expired, _report_cache_get, _report_cache_set, _cache_set_insert_flag, _cache_delete, _cache_get_pending, _write_report_result, _maybe_insert_rebuild_task
 
@@ -179,6 +180,7 @@ def create_ads_reports(shop_id, date_str=None, force_refresh=False):
             print(f"[Ads Create] -> {key} FAIL: {e}")
 
     print(f"[Ads Create] {date_str}: created={len(result['created'])} skipped={len(result['skipped'])} errors={len(result['errors'])}")
+    ads_reports(client,'create',result)
     return result
 
 
@@ -197,7 +199,11 @@ def download_ads_reports(shop_id, date_str=None, force_refresh=False):
         source_context = provenance.context(shop_id, client)
     except provenance.EvidenceError as error:
         result['errors'].append({'type': 'account_identity', 'error': str(error)})
+        ads_result(client,shop_id,'identity','广告报告账户不一致',True,error=error,day=date_str)
         return result
+
+    if source_context and source_context.get('account_state') == 'verified':
+        ads_result(client,shop_id,'identity','广告报告账户不一致',False,day=date_str)
 
     for row in cached_rows:
         key = row['report_type']
@@ -239,6 +245,7 @@ def download_ads_reports(shop_id, date_str=None, force_refresh=False):
             result["errors"].append({"type": key, "error": hint})
 
     print(f"[Ads Download] {date_str}: downloaded={len(result['downloaded'])} pending={len(result['pending'])} errors={len(result['errors'])}")
+    ads_reports(client,'download',result)
     return result
 
 
@@ -261,10 +268,15 @@ def retry_expired(sid, *, reuse_client=False):
         if cfg:
             _cache_delete(sid, rt, rd)
             body = _build_report_body(cfg, rt, rd, rd)
+            current = client
             try:
-                new_id = (client if client is not None else _make_client(sid))._create_async_report(body)
+                if current is None:
+                    current = _make_client(sid)
+                new_id = current._create_async_report(body)
                 _report_cache_set(sid, rt, rd, new_id, "PENDING")
+                ads_result(current,sid,'recreate','过期广告报告重新申请失败',False,day=rd,kind=rt)
                 print(f"    -> recreated {new_id[:20]}...")
             except Exception as ex:
-                print(f"    -> FAIL: {ex}")
+                ads_result(current,sid,'recreate','过期广告报告重新申请失败',True,error=ex,day=rd,kind=rt)
+                print(f"    -> FAIL: {type(ex).__name__}")
 

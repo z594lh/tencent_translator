@@ -4,6 +4,7 @@
 不得从Gunicorn/Web import启动。只读预检使用python ai_worker.py --check。
 """
 from services.ai import database
+from services.incident_center import report as report_incident
 import argparse
 import signal
 import threading
@@ -72,7 +73,8 @@ def serve():
                     with state_lock:tasks=list(state.values())
                     for task in tasks:
                         cur.execute("UPDATE ai_tasks SET heartbeat_at=UTC_TIMESTAMP(3),lease_until=DATE_ADD(UTC_TIMESTAMP(3),INTERVAL 90 SECOND) WHERE id=%s AND status='running' AND owner_token=%s",(task['id'],task['owner_token']))
-            except Exception:
+            except Exception as exc:
+                report_incident('worker','ai_heartbeat','AI 消费者心跳或锁异常',level='critical',error=exc)
                 failed.set()
                 shutdown.set()
                 print('AI消费者心跳或进程锁异常，停止后续请求；请核对原任务，不自动重复收费',flush=True)
@@ -116,6 +118,7 @@ def serve():
                     try:
                         task=poll(slot!=0,shutdown=shutdown)
                     except Exception as exc:
+                        report_incident('worker','ai_claim','AI 队列领取失败',level='critical',error=exc)
                         print('AI 队列领取异常，停止新请求并等待进程恢复',type(exc).__name__,flush=True)
                         failed.set()
                         shutdown.set()
@@ -136,6 +139,7 @@ def serve():
                         job=memory_queue.claim()
                         if job:summary=pool.submit(supervisor.summarize,job,shutdown.is_set)
                     except Exception as exc:
+                        report_incident('worker','memory_claim','摘要队列领取失败',error=exc)
                         print('摘要队列检查失败',type(exc).__name__,flush=True)
                 if time.monotonic()-last_cleanup>3600:
                     last_cleanup=time.monotonic()
@@ -165,7 +169,8 @@ def main():
         report=check()
         print(dumps(report),flush=True);return 0 if report['status']=='ready' else 1
     try:return serve()
-    except Exception:
+    except Exception as exc:
+        report_incident('worker','ai_start','AI 消费者启动或存储失败',level='critical',error=exc)
         print('AI消费者启动或存储异常，请核对迁移与服务日志；不会自动重放已登记模型请求',flush=True)
         return 1
 

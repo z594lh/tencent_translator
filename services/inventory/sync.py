@@ -2,6 +2,7 @@
 from datetime import datetime
 
 from services.notifications.events import fire
+from services.incident_center import check, report
 from . import client, repository
 
 
@@ -60,7 +61,13 @@ def sync(shop_id, seller_skus=None, start_date_time=None):
             cur.execute("""UPDATE amazon_inventory_sync_runs SET finished_at=UTC_TIMESTAMP(),status='failed',
                 error_message=%s,pages=%s WHERE id=%s AND status='running'""",(message,pages,run))
             db.commit()
+            report('inventory','sync_failed','库存同步失败，原库存已保留',shop_id=shop_id,
+                   market=a.market,scope=a.scope,error=exc,job_id=run,stage=mode)
             raise client.InventoryError(message) from exc
+    if mode=='full':
+        check('inventory','full',[
+            dict(code='sku_missing',title='全量库存未返回在管商品',ref=sku,sku=sku,job_id=run)
+            for sku in missing],shop_id=shop_id,market=a.market,scope=a.scope)
     for event in events:
         fire('inventory_stock_changed',**event)
     return dict(run_id=run,synced_count=len(rows),total_fetched=len(rows),pages=pages,missing_count=len(missing))

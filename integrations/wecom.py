@@ -39,10 +39,10 @@ def send_text(content: str, mentioned_list: list = None, mentioned_mobile_list: 
         if result.get("errcode") == 0:
             return True
         else:
-            print(f"企业微信通知发送失败: {result}")
+            print(f"企业微信通知发送失败，错误码 {result.get('errcode')}")
             return False
     except Exception as e:
-        print(f"企业微信通知异常: {e}")
+        print(f"企业微信通知异常: {type(e).__name__}")
         return False
 
 

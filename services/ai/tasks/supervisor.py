@@ -1,6 +1,8 @@
 """隔离单个任务异常。进程锁或心跳丢失仍由主进程安全退出。"""
 from services.ai import database
 import logging
+from services.incident_center import report
+from services.incident_center.business import ai_failure
 from services.ai.tasks import chat_tasks, task_runner
 from services.ai.workspace import run_ledger
 from services.ai.memory import worker as memory_worker
@@ -24,6 +26,7 @@ def run(task,stopping,*,handlers):
                 message='任务意外中断，请核对原记录',completed_at=UTC_TIMESTAMP(3)
                 WHERE task_id=%s AND status='generating'""",(task['id'],))
             run_ledger.failed(cur,task,'任务中断，请核对原请求')
+        ai_failure(task, 'unknown', error=exc)
 
 
 def collect(future,slot):
@@ -32,6 +35,7 @@ def collect(future,slot):
     except Exception as exc:
         # 存储异常时不能猜测写入结果；停止续租，由既有凭据检查接管。
         log.error('AI 工作线程 %s 异常 %s，已隔离',slot,type(exc).__name__)
+        report('ai','thread_failure','AI 工作线程异常',error=exc,level='critical')
 
 
 def summarize(job,stopping):

@@ -24,15 +24,19 @@ def _retry_promotion_prices(cur, account, shipments):
                 or raw.get('transactionType') != 'Shipment'
                 or (raw.get('totalAmount') or {}).get('currencyCode') != account.currency):
             continue
-        projected = project(account.scope, raw)
+        diagnostics = {}
+        projected = project(account.scope, raw, diagnostics=diagnostics)
         for item in tx['items']:
             index = item['item_no']
             if item['price_issue'] != 'unknown_promotion_adjustment' or not 0 <= index < len(projected):
                 continue
             fresh = dict(zip(COLUMNS, projected[index]))
             # 同一商品可能分包或多行，必须核对原行身份、数量和费用，不能仅凭 SKU 替换。
-            if not fresh['price_issue'] and all(item[k] == fresh[k] for k in item if k not in ('sales','price_issue')):
-                item.update(sales=fresh['sales'], price_issue=None)
+            if all(item[k] == fresh[k] for k in item if k not in ('sales','price_issue')):
+                if not fresh['price_issue']:
+                    item.update(sales=fresh['sales'], price_issue=None)
+                elif diagnostics.get(index):
+                    item.update(diagnostics[index])
 
 
 def by_orders(cur,a,orders,refund_sources=None):

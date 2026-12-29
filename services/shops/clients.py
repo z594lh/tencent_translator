@@ -24,4 +24,5 @@ def get_ads_api_client(shop_id: int) -> AmazonAdsApiClient:
         **credentials, profile_id=shop["ads_profile_id"], region=shop["region"],
     )
     client.credential_group_id = shop["credential_group_id"]
+    client.marketplace_id = shop.get("marketplace_id")
     return instrument(client, shop)

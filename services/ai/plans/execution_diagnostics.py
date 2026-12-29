@@ -1,5 +1,6 @@
 """执行异常脱敏诊断：保存阶段、异常类型和代码位置，不记录SQL参数、凭证或响应原文。"""
 import logging
+from services.incident_center import report
 from pathlib import Path
 import traceback
 
@@ -23,4 +24,6 @@ def capture(error, stage, execution_id):
               'locations': locations[-6:]}
     if code is not None: result['error_code'] = code
     LOGGER.error('AI execution %s failed: %s', execution_id, result)
+    report('ai_action','execution_error','AI 行动执行异常，请核对平台状态',level='critical',
+           job_id=execution_id,error=error,feature=stage,stage=stage)
     return result

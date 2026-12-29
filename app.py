@@ -34,6 +34,8 @@ from blueprints.pricing import pricing_bp
 from blueprints.product_board import product_board_bp
 from blueprints.reports import reports_bp
 from blueprints.cron import cron_bp
+from blueprints import incident_hooks
+from blueprints.incidents import incidents_bp
 from blueprints.permissions import permissions_bp
 from blueprints.ui_config import ui_config_bp
 from blueprints.business_dictionary import business_dictionary_bp
@@ -77,6 +79,7 @@ def get_config():
 
 
 BLUEPRINTS = (
+    incidents_bp,
     auth_bp,
     translation_bp,
     ai_image_bp,
@@ -147,6 +150,7 @@ def create_app(test_config=None):
 
     flask_app.before_request(log_request)
     flask_app.after_request(log_response)
+    incident_hooks.install(flask_app)
     flask_app.add_url_rule('/api/config', 'get_config', get_config, methods=['GET'])
 
     for blueprint in BLUEPRINTS:

@@ -2,6 +2,7 @@ import time
 from datetime import datetime, timedelta
 from services.business_reports.calendar import ORDER_STORAGE
 from core.database import get_db_connection
+from services.incident_center import report
 from services.shops.repository import get_all_active_shops
 import services.notifications.handlers
 
@@ -32,6 +33,7 @@ def _sync_order_items_batch(shop_id, order_ids, label=""):
             if result.get('error'):
                 items_errors.append({"order_id": oid, "error": result['error']})
         except Exception as e:
+            report('orders','items','订单商品同步失败',shop_id=shop_id,ref=oid,order_id=oid,error=e)
             items_errors.append({"order_id": oid, "error": str(e)})
         time.sleep(0.3)
     return items_total, items_errors
@@ -64,6 +66,7 @@ def run_recent():
                 print(f"[{now_str}] [Cron] 店铺[{shop_name}] 近期订单商品同步完成: {items_total} 条"
                       f"{f', 错误: {len(items_errors)}个' if items_errors else ''}")
         except Exception as e:
+            report('orders','recent','近期订单同步中断',shop_id=shop_id,error=e)
             print(f"[{now_str}] [Cron] 店铺[{shop_name}] 近期订单同步异常: {e}")
 
 
@@ -108,6 +111,7 @@ def run_week():
                 print(f"[{now_str}] [Cron] 店铺[{shop_name}] 本周订单商品同步完成: {items_total} 条"
                       f"{f', 错误: {len(items_errors)}个' if items_errors else ''}")
         except Exception as e:
+            report('orders','week','本周订单同步中断',shop_id=shop_id,error=e)
             print(f"[{now_str}] [Cron] 店铺[{shop_name}] 本周订单同步异常: {e}")
 
 
@@ -131,4 +135,5 @@ def run_month():
             if result.get('error'):
                 print(f"[{now_str}] [Cron] 店铺[{shop_name}] 本月订单列表同步错误: {result['error']}")
         except Exception as e:
+            report('orders','month','本月订单同步中断',shop_id=shop_id,error=e)
             print(f"[{now_str}] [Cron] 店铺[{shop_name}] 本月订单同步异常: {e}")

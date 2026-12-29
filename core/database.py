@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 load_dotenv(override=False)
 
 
-def get_db_connection():
+def get_db_connection(*, timeout=None):
     """获取 MySQL 数据库连接"""
     return pymysql.connect(
         host=os.getenv("DB_HOST", "localhost"),
@@ -16,7 +16,8 @@ def get_db_connection():
         password=os.getenv("DB_PASSWORD", ""),
         database=os.getenv("DB_NAME", "ai_image_project"),
         charset='utf8mb4',
-        cursorclass=pymysql.cursors.DictCursor
+        cursorclass=pymysql.cursors.DictCursor,
+        **({'connect_timeout': timeout, 'read_timeout': timeout, 'write_timeout': timeout} if timeout else {})
     )
 
 

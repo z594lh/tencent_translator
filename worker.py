@@ -11,6 +11,7 @@ import time
 from services.invoices.worker import _start_invoice_workers
 from services.labels.worker import _start_label_workers
 from core.database import get_db_connection
+from services.incident_center import report
 
 
 WORKER_LOCK_NAME = "tencent_translator_background_workers"
@@ -72,6 +73,7 @@ def main():
         while not stop_event.wait(1):
             dead_threads = [thread.name for thread in threads if not thread.is_alive()]
             if dead_threads:
+                report('worker','thread_lost','箱唛或发票消费线程异常退出',level='critical')
                 print(
                     f"[Background Worker] 消费线程异常退出: {', '.join(dead_threads)}",
                     flush=True,
@@ -86,6 +88,7 @@ def main():
                     # 必须停止消费者，由 systemd 重启整个进程重新获取锁。
                     lock_conn.ping(reconnect=False)
                 except Exception as exc:
+                    report('worker','lock_lost','文件消费者锁连接断开',level='critical',error=exc)
                     print(f"[Background Worker] 任务锁连接已断开: {exc}", flush=True)
                     exit_code = 1
                     stop_event.set()
@@ -97,6 +100,7 @@ def main():
         for thread in threads:
             thread.join()
     except Exception as exc:
+        report('worker','file_worker','文件消费者异常',level='critical',error=exc)
         print(f"[Background Worker] 启动或运行失败: {exc}", flush=True)
         stop_event.set()
         exit_code = 1

@@ -1,5 +1,6 @@
 """订单和明细的增量及指定范围同步。"""
 import time
+from services.incident_center import report
 from services.shops.clients import get_sp_api_client
 from services.notifications.events import fire
 from services.orders.repository import sync_orders_to_db, sync_order_items_to_db
@@ -42,6 +43,8 @@ def _sync_orders(shop_id, created_after=None, created_before=None, last_updated_
             time.sleep(0.5)
 
         synced_count, error, new_orders = sync_orders_to_db(shop_id, all_orders)
+        if error:
+            report('orders','save','订单列表写入异常',shop_id=shop_id,market=client.marketplace_id)
         _notify_new(shop_id, new_orders)
 
         return {
@@ -52,6 +55,7 @@ def _sync_orders(shop_id, created_after=None, created_before=None, last_updated_
         }
 
     except Exception as e:
+        report('orders','sync','订单列表同步失败',shop_id=shop_id,error=e)
         return {
             "synced_count": 0,
             "total_fetched": len(all_orders),
@@ -92,6 +96,9 @@ def _sync_order_items(shop_id, order_id):
             time.sleep(0.5)
 
         synced_count, error = sync_order_items_to_db(shop_id, order_id, client.marketplace_id, all_items)
+        if error:
+            report('orders','items','订单商品同步失败',shop_id=shop_id,market=client.marketplace_id,
+                   ref=order_id,order_id=order_id)
 
         return {
             "synced_count": synced_count,
@@ -100,6 +107,8 @@ def _sync_order_items(shop_id, order_id):
         }
 
     except Exception as e:
+        report('orders','items','订单商品同步失败',shop_id=shop_id,market=client.marketplace_id,
+               ref=order_id,order_id=order_id,error=e)
         return {
             "synced_count": 0,
             "total_fetched": len(all_items),

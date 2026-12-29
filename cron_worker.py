@@ -13,6 +13,7 @@ from services.cron_tasks import catalog, repository as repo
 from services.cron_tasks.execution import reconcile
 from services.cron_tasks.locking import TaskLock, BusyError, identity
 from services.cron_tasks.retention import prune_history
+from services.incident_center import maintenance, report
 
 
 def main():
@@ -27,10 +28,12 @@ def main():
 
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
+    maintenance_stop = None
     try:
         with TaskLock('_worker'):
             instance = uuid.uuid4().hex
             server, uid = identity()
+            maintenance_stop = maintenance.start()
             children = {}
             last_heartbeat = last_reconcile = last_prune = 0
             prune_interval = 3600
@@ -54,6 +57,7 @@ def main():
                             if result['records'] or result['files'] or result['errors']:
                                 print(f"计划任务七天清理：记录{result['records']}条，日志{result['files']}个，未处理{result['errors']}个", flush=True)
                         except Exception as exc:
+                            report('worker','cron_prune','计划任务历史清理失败',error=exc)
                             prune_interval = 60
                             print(f'执行记录清理暂不可用（{type(exc).__name__}），稍后重试，不影响任务领取', flush=True)
                     if not stop:
@@ -63,12 +67,19 @@ def main():
                                 '--run-id', str(pending['id']), '--instance', instance],
                                 cwd=str(catalog.ROOT), stdin=subprocess.DEVNULL, close_fds=True, shell=False)
                 except Exception as exc:
+                    report('worker','cron_loop','计划任务服务暂不可用',error=exc)
                     print(f'计划任务服务暂不可用（{type(exc).__name__}），不新启动任务', flush=True)
                 time.sleep(1)
             repo.worker_heartbeat(instance, server, uid, accepting=False)
     except BusyError:
         print('已有计划任务执行服务实例，本实例退出', flush=True)
         return 1
+    except Exception as exc:
+        report('worker','cron_stopped','计划任务消费者异常退出',error=exc,level='critical')
+        raise
+    finally:
+        if maintenance_stop:
+            maintenance_stop.set()
     return 0
 
 

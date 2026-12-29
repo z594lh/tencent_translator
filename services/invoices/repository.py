@@ -4,6 +4,7 @@ import shutil
 import uuid
 from datetime import datetime, timedelta
 from core.database import get_db_connection
+from services.incident_center import report
 
 
 INVOICE_TASK_DIR = os.path.join('static', 'shipping_invoice_templates', 'task')
@@ -72,6 +73,10 @@ def _update_invoice_task(task_id, status=None, progress=None, message=None, resu
             conn.commit()
     finally:
         conn.close()
+
+
+    if status == 'failed':
+        report('files','invoice_failed','发票导出失败',job_id=task_id)
 
 
 def _get_invoice_task(task_id):
