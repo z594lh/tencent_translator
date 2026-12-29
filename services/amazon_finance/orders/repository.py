@@ -5,6 +5,34 @@ from decimal import Decimal
 
 from ..accounts import active_account
 from .fees import extract_fees_from_items
+from .items import COLUMNS, project
+
+
+def _retry_promotion_prices(cur, account, shipments):
+    """旧投影可能早于优惠规则更新。只读异常交易原文，不改账本或重算已确认行。"""
+    pending = {tx['transaction_id']: tx for tx in shipments
+               if any(i['price_issue'] == 'unknown_promotion_adjustment' for i in tx['items'])}
+    if not pending:
+        return
+    cur.execute("""SELECT transaction_id,order_id,raw_json FROM amazon_finance_events
+        WHERE scope_id=%s AND currency=%s AND kind='Shipment' AND transaction_id IN %s""",
+        (account.scope, account.currency, tuple(pending)))
+    for row in cur.fetchall():
+        tx = pending[row['transaction_id']]
+        raw = json.loads(row['raw_json'], parse_float=Decimal)
+        if (row['order_id'] != tx['amazon_order_id'] or raw.get('transactionId') != row['transaction_id']
+                or raw.get('transactionType') != 'Shipment'
+                or (raw.get('totalAmount') or {}).get('currencyCode') != account.currency):
+            continue
+        projected = project(account.scope, raw)
+        for item in tx['items']:
+            index = item['item_no']
+            if item['price_issue'] != 'unknown_promotion_adjustment' or not 0 <= index < len(projected):
+                continue
+            fresh = dict(zip(COLUMNS, projected[index]))
+            # 同一商品可能分包或多行，必须核对原行身份、数量和费用，不能仅凭 SKU 替换。
+            if not fresh['price_issue'] and all(item[k] == fresh[k] for k in item if k not in ('sales','price_issue')):
+                item.update(sales=fresh['sales'], price_issue=None)
 
 
 def by_orders(cur,a,orders,refund_sources=None):
@@ -51,6 +79,7 @@ def by_orders(cur,a,orders,refund_sources=None):
             else:
                 # 未分摊金额只计入店铺，不能把退款摊给当天其他商品。
                 refunds[None] -= tx['amount']
+    _retry_promotion_prices(cur, a, shipments)
     return shipments,dict(refunds)
 
 

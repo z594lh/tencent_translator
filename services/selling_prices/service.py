@@ -1,7 +1,7 @@
 """利润售价公开服务：当前报价、订单日汇总、只读平台采集。"""
 import re
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from services.amazon_finance.accounts import active_account
 from services.business_reports.calendar import bounds, supported
@@ -81,10 +81,69 @@ def _identical_lines(candidates, items):
             and len({r['order_item_id'] for r in candidates})==len(items))
 
 
+def _remaining_price(line, qty, needed, confirmed, has_price_gap, estimate):
+    """只给未确认价格的件数取价，不重复应用活动或已确认的商品金额。"""
+    amount, discount = line['item_price_amount'], line['promotion_discount_amount']
+    evidence = dict(order_amount=amount, order_discount=discount, ordered_quantity=qty,
+                    confirmed_sales=confirmed)
+    errors = []
+    if amount is not None:
+        order = resolve(quantity=qty, order_amount=amount, order_discount=discount)
+        if line['item_price_currency_code'] != 'USD' or (discount and line['promotion_discount_currency_code'] != 'USD'):
+            errors.append('order_currency_mismatch')
+        elif order['line_amount'] is None:
+            errors.extend(order['reason_codes'])
+        elif has_price_gap and order['line_amount'] < confirmed:
+            errors.append('order_net_below_confirmed_sales')
+        else:
+            if needed != qty:
+                # 有异常包裹时只分摊未核实差额。普通未发货行沿用原单件均价口径。
+                if has_price_gap:
+                    order['line_amount'] -= confirmed
+                    order['reason_codes'].append('remaining_order_net_estimate')
+                else:
+                    order['line_amount'] = money(order['line_amount'] * needed / qty)
+                    order['reason_codes'].append('partial_shipment_order_unit_estimate')
+                order['quantity'] = needed
+                order['unit_price'] = order['line_amount'] / needed
+            if has_price_gap or needed != qty:
+                order['status'] = 'estimated'
+            order['evidence'].update(evidence)
+            return order
+
+    result = (resolve(quantity=needed, free_fba_replacement=True)
+              if _free_fba_replacement(line) else estimate(line, needed))
+    result['evidence'].update(evidence)
+    result['reason_codes'].extend(errors)
+    if errors:
+        result['reason_codes'].append('report_order_price_fallback')
+    return result
+
+
+def _allocate_price(base, parts):
+    """同一订单行只取一次暂估总额。累计到分后作差，避免拆包舍入丢分。"""
+    total = base['line_amount']
+    units = 0
+    allocated = Decimal(0)
+    for part in parts:
+        qty = part['quantity']
+        units += qty
+        amount = None
+        if total is not None:
+            subtotal = total if units == base['quantity'] else money(total * units / base['quantity'])
+            amount = subtotal - allocated
+            allocated = subtotal
+        yield {**base, 'quantity': qty, 'line_amount': amount,
+               'unit_price': amount / qty if amount is not None else None,
+               'reason_codes': [*part['reason_codes'], *base['reason_codes']],
+               'evidence': {**base['evidence'], **part['evidence']}}
+
+
 def assemble(lines, finance_rows, estimate):
     """纯组装：按订单行/SKU匹配实际金额，部分发货仅补剩余数量，不复制ASIN收入。"""
     results = []; matched_qty = {}; fees = {}; financial_qty = {}; financial_sales = {}; unfinished = {}
     financial_free_replacements = {}
+    price_gaps, confirmed = {}, {}
     packages = shipments(finance_rows)
     grouped, products = {}, {}
     for line in lines:
@@ -117,9 +176,13 @@ def assemble(lines, finance_rows, estimate):
             if result['source'] == 'fba_replacement_financial':
                 result['evidence']['financial_item_total'] = dict(currencyCode='USD',currencyAmount=item['item_amount'])
             result['evidence'].update(fba=item['fba'], commission=item['commission'], transaction_id=frow['transaction_id'], transaction_status=frow['transaction_status'], item_index=index)
-            results.append((line, result, line['order_item_id']))
             financial_qty[sku] = financial_qty.get(sku, 0) + qty
-            if result['line_amount'] is not None:
+            if result['status'] == 'unavailable' or result['line_amount'] is None:
+                result['reason_codes'].append('report_financial_price_fallback')
+                price_gaps.setdefault(identity, []).append(result)
+            else:
+                results.append((line, result, line['order_item_id']))
+                confirmed[identity] = confirmed.get(identity, Decimal(0)) + result['line_amount']
                 financial_sales[sku] = financial_sales.get(sku, Decimal(0)) + result['line_amount']
             # 成本仍使用原有FBA/佣金解析，不引入新的费用算法。
             fba,commission = item['fba'],item['commission']
@@ -131,32 +194,28 @@ def assemble(lines, finance_rows, estimate):
         remaining = qty - matched_qty.get(line['id'], 0)
         if qty <= 0 or remaining < 0:
             raise PriceUnavailable('order_financial_quantity_mismatch')
-        if not remaining:
+        gaps = price_gaps.get(line['id'], [])
+        if not remaining and not gaps:
             continue
-        replacement = _free_fba_replacement(line)
-        if line['item_price_amount'] is not None:
-            result = resolve(quantity=qty, order_amount=line['item_price_amount'], order_discount=line['promotion_discount_amount'])
-            if line['item_price_currency_code'] != 'USD' or (line['promotion_discount_amount'] and line['promotion_discount_currency_code'] != 'USD'):
-                result = repo.missing(qty, 'USD', 'order_currency_mismatch')
-            result['quantity'] = remaining
-            if remaining != qty and result['line_amount'] is not None:
-                result['line_amount'] = money(result['line_amount'] * remaining / qty)
-                result['unit_price'] = result['line_amount'] / remaining
-                # 订单仅有整行总额，剩余包裹按单件均值暂估，不能标成已确认发货金额。
-                result['status'] = 'estimated'
-                result['reason_codes'].append('partial_shipment_order_unit_estimate')
-            result['evidence'].update(order_amount=line['item_price_amount'], order_discount=line['promotion_discount_amount'], ordered_quantity=qty)
-        elif replacement:
-            result = resolve(quantity=remaining, free_fba_replacement=True)
-        else:
-            result = estimate(line, remaining)
-        results.append((line, result, line['order_item_id']))
-        entry = unfinished.setdefault(line['seller_sku'], {'qty':0, 'fee_estimate_qty':0, 'sales':Decimal(0)})
-        entry['qty'] += remaining
-        if not (replacement and result['line_amount'] == 0):
-            entry['fee_estimate_qty'] += remaining
-        if result['line_amount'] is not None:
-            entry['sales'] += result['line_amount']
+        sku = line['seller_sku']
+        parts = list(gaps)
+        if remaining:
+            parts.append(dict(quantity=remaining, reason_codes=[], evidence={}))
+        needed = sum(p['quantity'] for p in parts)
+        base = _remaining_price(line, qty, needed, confirmed.get(line['id'], Decimal(0)), bool(gaps), estimate)
+        for result in _allocate_price(base, parts):
+            results.append((line, result, line['order_item_id']))
+            if result['evidence'].get('transaction_id'):
+                # 该包裹已计实际费用，不能再次按报价估算费用。
+                if result['line_amount'] is not None:
+                    financial_sales[sku] = financial_sales.get(sku, Decimal(0)) + result['line_amount']
+                continue
+            entry = unfinished.setdefault(sku, {'qty':0, 'fee_estimate_qty':0, 'sales':Decimal(0)})
+            entry['qty'] += remaining
+            if not (_free_fba_replacement(line) and result['line_amount'] == 0):
+                entry['fee_estimate_qty'] += remaining
+            if result['line_amount'] is not None:
+                entry['sales'] += result['line_amount']
 
     return {'results':results, 'financial_qty':financial_qty, 'financial_sales':financial_sales,
             'financial_free_replacements':financial_free_replacements,
@@ -165,13 +224,21 @@ def assemble(lines, finance_rows, estimate):
 
 def _report_quote(line, qty, at, payload, snapshot=None, *, standard_only=False):
     """报表暂估均按下单时刻计算，降级时可只验证 Listing 报价。"""
+    # 只隔离报价内容解析异常。数据库、订单归属和核算校验异常必须继续上抛。
+    try:
+        return _resolve_report_quote(line, qty, at, payload, snapshot, standard_only)
+    except (KeyError, TypeError, AttributeError, InvalidOperation, OverflowError):
+        return repo.missing(qty, 'USD', 'invalid_report_quote', snapshot)
+
+
+def _resolve_report_quote(line, qty, at, payload, snapshot, standard_only):
     if standard_only:
         offer_fields = {'audience', 'currency', 'start_at', 'end_at', 'our_price'}
         payload = {'products': [
             {**product, 'offers': [{k: v for k, v in offer.items() if k in offer_fields}
                                   for offer in product['offers']]}
             for product in payload.get('products', [])
-            if product['sku'] == line['seller_sku'] and product['asin'] == line['asin']
+            if product.get('sku') == line['seller_sku'] and product.get('asin') == line['asin']
         ]}
     return resolve(payload=payload, sku=line['seller_sku'], asin=line['asin'], at=at,
                    quantity=qty, audience='B2B' if line['is_business_order'] else 'ALL',
@@ -245,7 +312,7 @@ def day_data(shop_id, day, *, connection=None):
                         first_ready = repo.first_ready_snapshot(cur, account)
                         first_ready_loaded = True
                     if first_ready:
-                        row, error = first_ready, None
+                        row, error = first_ready, first_ready.get('payload_error')
                 if not error:
                     result = _report_quote(line, qty, at, row['payload'], row)
                     result['evidence']['captured_at'] = row['captured_at']
@@ -299,8 +366,8 @@ def day_data(shop_id, day, *, connection=None):
 
             data = assemble(lines, finance, estimate)
             data.update(refunds=refunds, refund_sources=refund_sources, account=account_finance)
-            errors = []
-            warnings = {'catalog_estimates': 0, 'sync_gap_estimates': 0, 'missing_prices': {}}
+            warnings = {'catalog_estimates': 0, 'sync_gap_estimates': 0, 'missing_prices': {},
+                        'price_fallbacks': {}}
             for line, result, identifier in data['results']:
                 result['evidence'].update(ordered_at=line['purchase_date'].replace(tzinfo=repo.BUSINESS_ZONE).isoformat(),
                     asin=line['asin'], audience='B2B' if line['is_business_order'] else 'ALL')
@@ -310,22 +377,22 @@ def day_data(shop_id, day, *, connection=None):
                         order_total_amount=line['order_total_amount'])
                 repo.audit(cur, account, line['amazon_order_id'], identifier, line['seller_sku'], day, result)
                 reasons = result['reason_codes']
+                sku = line['seller_sku']
+                if 'report_financial_price_fallback' in reasons or 'report_order_price_fallback' in reasons:
+                    fallback = warnings['price_fallbacks'].setdefault(sku, {'qty': 0, 'reasons': []})
+                    fallback['qty'] += result['quantity']
+                    fallback['reasons'] = list(dict.fromkeys([*fallback['reasons'], *reasons]))
+                if result['line_amount'] is None:
+                    missing = warnings['missing_prices']
+                    missing[sku] = missing.get(sku, 0) + result['quantity']
                 if 'report_sync_gap_estimate' in reasons:
                     warnings['sync_gap_estimates'] += 1
                 elif 'report_catalog_estimate' in reasons:
                     warnings['catalog_estimates'] += 1
-                elif 'report_price_unavailable' in reasons:
-                    sku = line['seller_sku']
-                    missing = warnings['missing_prices']
-                    missing[sku] = missing.get(sku, 0) + result['quantity']
-                elif result['status'] == 'unavailable':
-                    errors.append(line['seller_sku'] + ':' + ','.join(reasons))
             warnings['unassigned_refund'] = str(refunds.get(None,0))
             data['pricing_warnings'] = warnings
         if connection is None:
             conn.commit()
-        if errors:
-            raise PriceUnavailable(';'.join(errors[:10]))
         return data
     except Exception:
         if connection is None:

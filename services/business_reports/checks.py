@@ -4,6 +4,7 @@ from decimal import Decimal
 from .calendar import as_day
 
 AD_TYPES = ('spCampaigns','spAdvertisedProduct')
+PENDING_REASONS = ('order_item', 'fba_replacement_order', 'listing', 'promotion', 'missing_price')
 
 
 def ad_coverage(cur, sid, day):
@@ -17,15 +18,21 @@ def ad_coverage(cur, sid, day):
 def save(cur, day, priced, amounts):
     a = priced['account']
     lines, outstanding = [], set()
+    pending_qty = 0
+    verified_qty = 0
     for line, result, item_id in priced['results']:
         detail = result['evidence']
         tid = detail.get('transaction_id')
-        if not tid:
+        pending = not tid or result['status'] != 'actual'
+        if pending:
             outstanding.add(line['amazon_order_id'])
+            pending_qty += result['quantity']
+        else:
+            verified_qty += result['quantity']
         reason = result['source']
         if result['line_amount'] is None:
             reason = 'missing_price'
-        elif not tid and reason not in ('order_item','fba_replacement_order','listing'):
+        elif pending and reason not in PENDING_REASONS:
             reason = 'promotion'
         lines.append((line['amazon_order_id'], line['seller_sku'], 'shipment' if tid else 'estimate',
             tid or item_id, line['order_status'], result['quantity'], result['line_amount'],
@@ -50,8 +57,7 @@ def save(cur, day, priced, amounts):
         ON DUPLICATE KEY UPDATE zone_name=VALUES(zone_name),verified_qty=VALUES(verified_qty),
         pending_qty=VALUES(pending_qty),pending_orders=VALUES(pending_orders),missing_prices=VALUES(missing_prices),
         unassigned_refund=VALUES(unassigned_refund),ads_ready=VALUES(ads_ready),checked_at=VALUES(checked_at)""",
-        (a.scope,a.id,day,a.zone.key,sum(priced['financial_qty'].values()),
-         sum(r['qty'] for r in priced['unfinished'].values()),len(outstanding),
+        (a.scope,a.id,day,a.zone.key,verified_qty,pending_qty,len(outstanding),
          sum(priced['pricing_warnings']['missing_prices'].values()),priced['refunds'].get(None,0),
          int(priced['ads_ready'])))
 
@@ -73,8 +79,9 @@ def details(cur, a, day):
         o.order_status current_status FROM report_business_sources s
         LEFT JOIN amazon_orders o ON o.shop_id=%s AND o.marketplace_id=%s
         AND o.amazon_order_id=s.order_id COLLATE utf8mb4_unicode_ci
-        WHERE s.scope_id=%s AND s.report_date=%s AND s.source_kind='estimate'
-        ORDER BY s.order_id,s.sku""",(a.id,a.market,a.scope,day))
+        WHERE s.scope_id=%s AND s.report_date=%s
+          AND (s.source_kind='estimate' OR (s.source_kind='shipment' AND s.reason IN %s))
+        ORDER BY s.order_id,s.sku""",(a.id,a.market,a.scope,day,PENDING_REASONS))
     return list(cur.fetchall())
 
 

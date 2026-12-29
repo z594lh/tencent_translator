@@ -1,10 +1,41 @@
 """从账本原文生成订单商品行，不按 SKU 拆分店铺级费用。"""
 from decimal import Decimal
-from services.selling_prices.resolver import financial_amount
+from core.money import number
 from .fees import extract_fees_from_items
 
 COLUMNS = ('scope_id','transaction_id','item_no','shipment_id','order_item_id','sku','asin','quantity',
            'item_amount','sales','price_issue','zero_replacement','fba','commission','charges')
+
+
+def financial_amount(item, currency):
+    """仅取商品本金净额和独立商品优惠，不扣FBA/佣金、运费或税。"""
+    amount=None;extra=Decimal(0)
+    for part in item.get('breakdowns',[]) or []:
+        kind=part.get('breakdownType');value=part.get('breakdownAmount') or {}
+        if kind not in ('ProductCharges','PromoRebates'):continue
+        if value.get('currencyCode')!=currency:return None,'financial_currency_mismatch'
+        if kind=='ProductCharges':
+            if amount is not None:return None,'multiple_product_charge_groups'
+            # ProductCharges也可能有Shipping/GiftWrap等子项，仅商品本金用于本入口。
+            principal = [x for x in part.get('breakdowns',[]) if x.get('breakdownType') in ('OurPricePrincipal','Principal')]
+            if len(principal) != 1:return None,'financial_principal_unconfirmed'
+            principal_value = principal[0].get('breakdownAmount') or {}
+            if principal_value.get('currencyCode') != currency:return None,'financial_currency_mismatch'
+            amount=number(principal_value.get('currencyAmount'))
+        else:
+            children=part.get('breakdowns') or []
+            if not children and number(value.get('currencyAmount'))!=0:return None,'unknown_promotion_adjustment'
+            for child in children:
+                name=child.get('breakdownType');v=child.get('breakdownAmount') or {}
+                if name in ('ShippingDiscount','ShippingDiscountTax','PromotionDiscountTax'):continue
+                # OurPriceDiscount 是带符号的商品优惠，只计子项，不再叠加父金额或订单优惠。
+                if name not in ('OurPriceDiscount','PrincipalDiscount','PromotionDiscount','ItemPromotionDiscount','ItemDiscount'):
+                    return None,'unknown_promotion_adjustment'
+                value=number(v.get('currencyAmount'))
+                if v.get('currencyCode')!=currency or value is None:return None,'financial_discount_invalid'
+                extra+=value
+    if amount is None or amount+extra<0:return None,'financial_product_amount_missing'
+    return amount+extra,None
 
 
 def project(scope,tx):

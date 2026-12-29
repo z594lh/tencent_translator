@@ -42,7 +42,7 @@ def first_ready_snapshot(cur, account):
         AND status='ready' AND captured_at<=UTC_TIMESTAMP(6) ORDER BY captured_at,id LIMIT 1''', account)
     row = cur.fetchone()
     if row:
-        row['payload'] = json.loads(row.pop('payload_json'))
+        load_payload(row)
     return row
 
 
@@ -61,7 +61,14 @@ def next_ready_snapshot(cur, account, at):
 
 def load_payload(row):
     if 'payload' not in row:
-        row['payload'] = json.loads(row.pop('payload_json'))
+        try:
+            payload = json.loads(row.pop('payload_json'))
+        except (ValueError, TypeError):
+            payload = None
+        if not isinstance(payload, dict):
+            row['payload_error'] = 'invalid_price_snapshot'
+            payload = {}
+        row['payload'] = payload
     return row
 
 
@@ -100,6 +107,8 @@ def snapshot(cur, account, at):
     if at - row['captured_at'].replace(tzinfo=timezone.utc) > MAX_SNAPSHOT_AGE:
         return row, 'price_snapshot_stale'
     load_payload(row)
+    if row.get('payload_error'):
+        return row, row['payload_error']
     if not snapshot_is_fresh(row, at):
         return row, 'price_snapshot_stale'
     return row, None

@@ -67,6 +67,12 @@ def run_daily(start=None, end=None):
                     if pricing['sync_gap_estimates'] or pricing['catalog_estimates']:
                         print(f"[{now_str}] [Cron] {report_date} shop={shop} 取价暂估"
                               f"：同步缺口核对 {pricing['sync_gap_estimates']} 行，Listing 报价 {pricing['catalog_estimates']} 行")
+                    fallbacks = pricing.get('price_fallbacks', {})
+                    if fallbacks:
+                        sample = '、'.join(f"{sku} ({','.join(info['reasons'])})"
+                                           for sku, info in sorted(fallbacks.items())[:10])
+                        print(f"[{now_str}] [Cron] {report_date} shop={shop} 商品价格待核实，"
+                              f"已保留实际费用，{len(fallbacks)} 个 SKU 共 {sum(i['qty'] for i in fallbacks.values())} 件。{sample}")
                     missing = pricing['missing_prices']
                     if missing:
                         sku_sample = '、'.join(sorted(missing)[:10])

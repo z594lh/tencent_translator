@@ -49,7 +49,8 @@ def _generate_priced_daily(cursor, sid, report_date, costs_for, priced):
     profit = sales - total_cost
     status = ('partial' if priced['unfinished'] else 'settled') if has_finance or not priced['unfinished'] else 'estimated'
     priced['ads_ready'] = checks.ad_coverage(cursor, sid, report_date)
-    if priced['pricing_warnings']['missing_prices'] or priced['refunds'].get(None) or not priced['ads_ready']:
+    if (priced['pricing_warnings']['missing_prices'] or priced['pricing_warnings'].get('price_fallbacks')
+            or priced['refunds'].get(None) or not priced['ads_ready']):
         status = 'partial'
     return {'total_sales':sales, 'order_count':priced['order_count'], 'sku_count':len(quantities),
             'total_product_cost':product_cost, 'total_headway':headway, 'total_fba_fees':fba,
