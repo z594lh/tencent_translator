@@ -4,7 +4,7 @@ import re
 from services.ai.workspace.binding import owner
 from services.ai.core.codec import dumps, digest
 from services.ai.workspace import access
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.tasks import chat_tasks
 from services.ai.conversations import conversation_queries, conversation_store
 from services.ai.conversations.protocol import VERSION
@@ -74,7 +74,7 @@ def send(managed_id,actor,body):
 
 def enqueue_guidance(session_id,managed_id,body,actor):
     """只登记托管指导。与每日任务共用账户商品范围，保留真实发言人。"""
-    from services.ai.conversations.conversation_queries import require_session
+    from services.ai.conversations.scope import require_session
     if not isinstance(body,dict) or set(body)!={'text','request_token','confirm_ai'} or body['confirm_ai'] is not True:
         raise DomainError('请输入问题并确认AI分析可能计费')
     text=body['text'];token=body['request_token']

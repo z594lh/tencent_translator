@@ -6,12 +6,12 @@ query提供人员汇总和趋势，breakdown_service复用读取/汇总处理SKU
 """
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from services.listing_performance import ownership_repository as ownership
 from services.listing_performance import order_counts
-from services.listing_performance.common import (
-    DomainError, positive_id, parse_date, market_config, day_bounds, utc_now, identity, validate_shop,
-)
+from core.validation import DomainError, positive_id
+from core.time import parse_date, day_bounds, utc_now
+from services.listing_performance.common import market_config, identity, validate_shop
 
 AMOUNTS = ('sales_amount','product_cost','headway_cost','platform_fees','fba_fees',
            'other_fees','ad_cost','ad_sales','refund_loss','sku_report_profit')

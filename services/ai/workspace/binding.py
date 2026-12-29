@@ -1,7 +1,9 @@
 """共享商品执行人和托管指导身份校验。"""
 from services.ai import database
-from services import operator_accounts
-from services.listing_performance.common import DomainError, identity, utc_now
+from services.permissions import operators as operator_accounts
+from core.validation import DomainError
+from services.listing_performance.common import identity
+from core.time import utc_now
 from services.listing_performance import ownership_repository
 from services.ai.conversations import conversation_store
 from services.ai.workspace import access

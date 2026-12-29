@@ -19,7 +19,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.insert(0, PROJECT_ROOT)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
-from scripts.cron import _now_str
+from core.time import local_timestamp as _now_str
 
 
 def run(shop_id=None, start_date=None, end_date=None):
@@ -29,7 +29,7 @@ def run(shop_id=None, start_date=None, end_date=None):
     会申请Amazon报告、下载文件并写amazon_fba_storage_fees，不是只读报表生成。
     单店异常向外抛，多店结果逐店打印；月份以报告实际返回为准，不自动伪造补齐。
     """
-    from services.fba_storage_fee_service import sync_storage_fees, sync_all_storage_fees
+    from services.storage_fees.sync import sync_storage_fees, sync_all_storage_fees
 
     if shop_id:
         result = sync_storage_fees(shop_id, start_date=start_date, end_date=end_date)

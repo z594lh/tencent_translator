@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from dotenv import load_dotenv
 load_dotenv(ROOT / '.env', override=True)
-from services.ads_history_service import run_due
+from services.advertising.history.worker import run_due
 
 
 def run():

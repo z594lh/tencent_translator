@@ -1,7 +1,7 @@
 """Listing解析为AI商品范围；不新增托管、不修改负责人，不返回账户密钥。"""
 from services.ai import database
 from services.ai.conversations import conversation_store
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from services.ai.workspace import access
 
 FROM='''FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND BINARY s.marketplace_id=BINARY l.marketplace_id
@@ -59,9 +59,3 @@ def public(row):
     return {**{k:row.get(k) for k in ('shop_name','asin','sku','product_name','item_name','main_image_url')},
             'id':str(row['product_id']),'shop_id':str(row['shop_id']),'managed_id':str(row['id']) if row['id'] else None,
             'marketplace_id':row['marketplace_id'],'is_managed':row['id'] is not None,'enabled':bool(row['enabled']) if row['id'] else True}
-
-
-def listing(params,actor,permission='ai_chat:use'):
-    """对话和工具选择器共用授权商品目录。"""
-    from services.ai.workspace import catalog
-    return catalog.listing(params,actor,permission)

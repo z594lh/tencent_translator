@@ -8,8 +8,8 @@ from copy import deepcopy
 from collections.abc import Mapping
 from pathlib import Path
 import pymysql
-from services.mysql_service import get_db_connection
-from services.listing_performance.common import DomainError, positive_id
+from core.database import get_db_connection
+from core.validation import DomainError, positive_id
 
 DEFAULTS=json.loads(Path(__file__).with_name('defaults.json').read_text(encoding='utf8'))['groups']
 CACHE_SECONDS=15

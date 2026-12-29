@@ -5,12 +5,13 @@ from decimal import Decimal
 
 from flask import Blueprint, current_app, jsonify, request
 
-from blueprints.amazon.listing import sync_listings_to_db, _auto_sync_products
+from services.listings.repository import sync_listings_to_db
+from services.listings.sync import _auto_sync_products
 from blueprints.user_auth import login_required, permission_required
 from services.cron_tasks.execution import resource_guard
 from services.inbound import queries
 from services.inbound.sync import sync
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 
 amazon_inbound_plans_bp = Blueprint('amazon_inbound_plans', __name__, url_prefix='/api')
 
@@ -69,12 +70,7 @@ def sync_inbound(plan_id=None, shipment_id=None):
         shop = _shop(request.get_json() or {})
         if shipment_id:
             with closing(get_db_connection()) as conn, conn.cursor() as cur:
-                cur.execute('SELECT inbound_plan_id FROM amazon_inbound_shipments WHERE shop_id=%s AND shipment_id=%s',
-                            (shop, shipment_id))
-                row = cur.fetchone()
-                if not row:
-                    raise ValueError('该店铺未找到指定货件')
-                plan_id = row['inbound_plan_id']
+                plan_id = queries.shipment_plan(cur, shop, shipment_id)
         result = sync(shop, (sync_listings_to_db, _auto_sync_products), plan_id, limit=2)
         message = f"已更新 {result['updated']} 个计划"
         if result['remaining']:

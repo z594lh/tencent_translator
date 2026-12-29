@@ -1,13 +1,10 @@
 # app.py
-from flask import Flask, request, jsonify
+from flask import Flask, jsonify
 from flask_cors import CORS
 from datetime import datetime, date
 import os
 
-from config import config
-
 # 导入各个功能模块的 Blueprint
-from blueprints.pages import pages_bp
 from blueprints.user_auth import auth_bp
 from blueprints.translation import translation_bp
 from blueprints.ai_image import ai_image_bp
@@ -46,18 +43,10 @@ from blueprints.sellersprite_keywords import sellersprite_bp
 from blueprints.sellersprite_competitors import competitors_bp
 from blueprints.sellersprite_keyword_web import sellersprite_web_bp
 
-import services.notification_handlers
-
-# 定时任务已迁移到 Ubuntu crontab，通过 scripts/cron/ 子模块执行
-# 不再使用 APScheduler，避免与系统计划任务重复运行
-# 如需查看原 APScheduler 代码，参考 services/scheduler.py
-
-def getConfigUrl():
-    """从配置中读取链接"""
-    return config.get_tencent_url()
+import services.notifications.handlers
 
 # 访问日志目录（相对于 WorkingDirectory，保持现有部署行为）
-LOG_DIR = 'log'
+from core.access_log import LOG_DIR, log_request, log_response
 
 # 自定义 JSON 序列化：datetime 统一返回 %Y-%m-%d %H:%M:%S
 try:
@@ -82,40 +71,12 @@ except ImportError:
             return super().default(o)
 
 
-def log_request():
-    print(f"[Request] {request.method} {request.path} - Content-Length: {request.content_length}", flush=True)
-
-
-def log_response(response):
-    ip = request.headers.get('X-Forwarded-For', request.access_route[0] if request.access_route else request.remote_addr)
-    route = request.endpoint or 'N/A'
-    method = request.method
-    now = datetime.now()
-    date_str = now.strftime("%Y-%m-%d")
-    time_str = now.strftime("%Y-%m-%d %H:%M:%S")
-
-    # 按天生成日志文件名：log/access-2025-07-03.log
-    log_file = os.path.join(LOG_DIR, f"access-{date_str}.log")
-
-    user = getattr(request, 'current_user', None)
-    username = user['username'] if user else '-'
-    log_line = f"{time_str} - {ip} - {username} - {method} {route}\n"
-
-    # 写入日志文件
-    with open(log_file, 'a', encoding='utf-8') as f:
-        f.write(log_line)
-
-    return response
-
-
 def get_config():
-    return jsonify({
-        'author_link': getConfigUrl()
-    })
+    """仅向 /fanyi 返回公开链接，不暴露翻译服务凭据。"""
+    return jsonify(author_link=os.getenv('TRANSLATION_AUTHOR_URL', '').strip() or '#')
 
 
 BLUEPRINTS = (
-    pages_bp,
     auth_bp,
     translation_bp,
     ai_image_bp,
@@ -163,7 +124,7 @@ def create_app(test_config=None):
     ``worker.py`` 的独立单实例进程负责，避免 Gunicorn 多 worker
     重复消费同一任务。
     """
-    flask_app = Flask(__name__, template_folder='templates', static_folder='static')
+    flask_app = Flask(__name__, template_folder=None, static_folder='static')
     if test_config:
         flask_app.config.update(test_config)
 

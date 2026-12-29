@@ -5,7 +5,8 @@
 身份是店铺+站点+精确SKU，区间为UTC左闭右开；负责历史与操作历史是不同概念。
 列表查询与原Listing接口分离；lock=True的方法可能加行锁/创建身份，不能当只读调用。
 """
-from services.listing_performance.common import DomainError, identity, json_data
+from core.validation import DomainError
+from services.listing_performance.common import identity, json_data
 
 
 def candidates(cursor):
@@ -165,7 +166,7 @@ def assignment_list(cursor, shop_id, sku, keyword, owner_user_id, unassigned, pa
 
     按店铺、精确SKU、关键词、负责人及是否分配筛选，补products中文名和归属。
     只读，按Listing ID倒序；统计与分页使用相同时间及负责人条件。"""
-    from services.listing_performance.common import utc_now
+    from core.time import utc_now
     now = utc_now()
     conditions, params = ['l.shop_id=%s', 'l.is_deleted=0'], [shop_id]
     if sku:

@@ -1,9 +1,10 @@
 """每日托管入队和消费。定时入口只登记，跨日消费不漂移任务日。"""
 from services.ai import database
 from datetime import timedelta, timezone
-from services import operator_accounts
-from services.listing_performance.common import DomainError, positive_id
+from services.permissions import operators as operator_accounts
+from core.validation import DomainError, positive_id
 from services.ai.tasks import chat_tasks
+from services.ai.tasks.schedule import clock, BJ, SOURCE_ZONE
 from services.ai.conversations import conversation_queries, conversation_store
 from services.ai_operations import daily_runner, managed_store
 from services.ai.core.codec import digest, dumps
@@ -29,13 +30,13 @@ def consume(task,*,stopping):
 def enqueue(managed_id,actor=None,source='manual',now=None):
     """与每日账本同事务登记唯一作业；cron允许离线排队，人工入口明确要求在线。"""
     if source not in ('manual','scheduled'):raise DomainError('每日触发来源无效')
-    now=now or daily_runner.clock()
+    now=now or clock()
     if now.tzinfo is None:raise DomainError('任务时钟必须包含时区')
     managed,identity=conversation_queries.managed_identity(managed_id)
     actor=positive_id(actor if actor is not None else managed['actor_id'],'人工授权人')
     daily_runner.authorize_actor(actor)
-    today=now.astimezone(daily_runner.BJ).date()
-    end=min(today-timedelta(days=1),now.astimezone(daily_runner.SOURCE_ZONE).date()-timedelta(days=1))
+    today=now.astimezone(BJ).date()
+    end=min(today-timedelta(days=1),now.astimezone(SOURCE_ZONE).date()-timedelta(days=1))
     with database.transaction(True) as cur:
         current=managed_store.target(cur,managed['id'],True)
         cur.execute("SELECT * FROM ai_operation_daily_runs WHERE managed_id=%s AND run_date=%s AND runtime_mode='conv_real'",(managed['id'],today))
@@ -66,12 +67,18 @@ def enqueue(managed_id,actor=None,source='manual',now=None):
         return {'run':managed_store.serialize_run(cur.fetchone()),'task':chat_tasks.public(task,True),'reused':False}
 
 
-def bind(task):
-    """持有同ASIN作业锁后才绑定当前共享会话，排队时不冻结旧记忆或旧数据。"""
-    managed,identity=conversation_queries.managed_identity(task['managed_id'])
-    if conversation_store.scope(identity)[1]!=task['scope_key']:raise DomainError('排队期间店铺账户变化，未继续原任务',409)
-    session=conversation_store.open_session(identity)
-    with database.transaction(True) as cur:
-        chat_tasks.fence(cur,task['id'],task['owner_token'])
-        cur.execute('UPDATE ai_tasks SET conversation_id=%s WHERE id=%s',(session['id'],task['id']))
-    return session
+def run_due(now=None):
+    """18:30后仅幂等入队；同ASIN忙/消费者离线仍保留任务，不在cron同步收费执行。"""
+    now=now or clock();local=now.astimezone(BJ)
+    if (local.hour,local.minute)<(18,30):
+        return {'status':'not_due','message':'尚未到北京时间18:30，未运行','runtime_mode':'real','processed':0,'failed':0}
+    results=[]
+    for managed_id in managed_store.enabled_targets():
+        try:
+            row=enqueue(managed_id,source='scheduled',now=now)
+            results.append({'id':row['run']['id'],'task_id':row['task']['id'] if row['task'] else None,
+                            'status':row['run']['status'],'reused':row['reused']})
+        except DomainError as error:
+            results.append({'managed_id':str(managed_id),'status':'enqueue_failed','message':str(error),'reused':False})
+    return {'status':'enqueued','message':'仅登记每日队列，不代表分析执行已完成','runtime_mode':'real','processed':len(results),
+            'failed':sum(r['status']=='enqueue_failed' for r in results),'runs':results}

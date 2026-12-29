@@ -1,4 +1,5 @@
 """纯问答持久化和增量摘要；工具返回、附件、规则及旧memory不进入续聊记忆。"""
+from services.ai.memory.turns import save
 from services.ai import database
 from services.ai.prompts.language import text as model_text
 
@@ -7,29 +8,12 @@ from datetime import timedelta, timezone
 from services.ai.prompts import prompt_settings
 from ..providers.contracts import Failure, output_limited
 from ..core.codec import digest,dumps
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 MAX_HISTORY_BYTES=60000
 KEEP_TURNS=5
 MAX_SOURCE_BYTES=90000
 MAX_SUMMARY_CALLS=3
-
-
-def save(cur,session,source_key,question,answer,source,actor_name,task_id=None,plan_id=None,created_at=None):
-    """在原任务完成事务保存准确自然问答；同来源不同内容拒绝覆盖。"""
-    if not isinstance(question,str) or not question.strip() or not isinstance(answer,str) or not answer.strip():raise DomainError(model_text('natural_history.a99388353f1a'),422)
-    hashed=digest([question,answer]);sid=session['id'] if isinstance(session,dict) else session
-    cur.execute('SELECT id,content_hash FROM ai_chat_turns WHERE source_key=%s',(source_key,));old=cur.fetchone()
-    if old:
-        if old['content_hash']!=hashed:raise DomainError(model_text('natural_history.2907d132104c'),409)
-        return old['id']
-    cur.execute('''INSERT INTO ai_chat_turns(conversation_id,source_key,task_id,plan_id,question,answer,content_hash,source,actor_name,created_at,completed_at)
-        VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,COALESCE(%s,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3))''',
-        (sid,source_key,task_id,plan_id,question,answer,hashed,source,(actor_name or 'ERP')[:100],created_at))
-    turn_id=cur.lastrowid
-    from .queue import notify
-    notify(cur,sid,task_id)
-    return turn_id
 
 
 def latest(cur,sid):

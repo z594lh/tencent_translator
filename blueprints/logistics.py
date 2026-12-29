@@ -22,901 +22,121 @@
 # ============================================================
 # 导入
 # ============================================================
-import io
-import json
-from datetime import datetime, date
 
-import openpyxl
-from flask import Blueprint, request, jsonify
-from services.inbound.shipping import waybill_items
-from services.mysql_service import get_db_connection
+from flask import Blueprint, request
 from blueprints.user_auth import login_required, permission_required
 
-logistics_bp = Blueprint('logistics', __name__, url_prefix='/api')
+from services.logistics import imports
+from services.logistics import waybills
+from services.logistics import providers
 
-# ============================================================
-# 常量
-# ============================================================
-WAYBILL_STATUS_INITIAL = 0    # 初始状态（草稿）
-WAYBILL_STATUS_COMPLETED = 5  # 最终状态（已完成）
+logistics_bp = Blueprint('logistics', __name__, url_prefix='/api')
 
 
 # ============================================================
 # 工具函数
 # ============================================================
-def _get_conn():
-    return get_db_connection()
-
-
-_PROVIDER_COLUMN_MAPPINGS = {
-    1: {
-        'header_row': 6,
-        'columns': {
-            'waybill_no': 3,
-            'shipment_id': 12,
-            'route_name': 4,
-            'total_cartons': 6,
-            'total_weight_kg': 7,
-            'cost_per_kg': 8,
-            'freight_cost_cny': 9,
-            'misc_cost_cny': 10,
-            'total_cost_cny': 11,
-            'destination_warehouse': 13,
-            'ship_date': 2,
-        },
-    },
-}
-
-
-def _val_or_none(val, cast_type=None):
-    """如果值为 None 或空字符串则返回 None，否则按类型转换"""
-    if val is None or val == '':
-        return None
-    if cast_type is not None:
-        return cast_type(val)
-    return val
-
-
-def _sync_waybill_expense(conn, waybill_no, total_cost_cny, new_status):
-    """
-    根据新状态同步运单的支出记录：
-      - 已完成 → 不存在则创建，已存在则更新金额
-      - 非已完成 → 存在则删除
-    """
-    if not waybill_no:
-        return
-    if new_status == WAYBILL_STATUS_COMPLETED:
-        from blueprints.transactions import create_transaction_for_source
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "SELECT id, amount FROM transactions WHERE source_type = 'logistics_waybill' AND source_no = %s LIMIT 1",
-                    (waybill_no,)
-                )
-                existing = cursor.fetchone()
-                amount = float(total_cost_cny or 0)
-                if existing:
-                    if float(existing['amount']) != amount:
-                        cursor.execute(
-                            "UPDATE transactions SET amount = %s WHERE id = %s",
-                            (amount, existing['id'])
-                        )
-                        conn.commit()
-                    return
-            create_transaction_for_source(
-                conn, 'logistics',
-                amount, datetime.now().strftime('%Y-%m-%d'),
-                f"运单 {waybill_no}", 'logistics_waybill', waybill_no, 'company'
-            )
-        except Exception as e:
-            print(f"[Logistics] 同步交易记录异常: {e}")
-    else:
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute(
-                    "DELETE FROM transactions WHERE source_type = 'logistics_waybill' AND source_no = %s",
-                    (waybill_no,)
-                )
-                conn.commit()
-        except Exception as e:
-            print(f"[Logistics] 删除支出记录异常: {e}")
-
-
 # ============================================================
 # 路由: 货代 列表 / 详情 / 新增 / 编辑 / 批量状态 / 删除
 # ============================================================
-
-@logistics_bp.route('/logistics-providers', methods=['GET'])
-@login_required
-@permission_required('logistics_providers:page')
-def list_providers():
-    """查询货代列表（支持分页、搜索）"""
-    try:
-        keyword = request.args.get('keyword', '').strip() or None
-        status = request.args.get('status', '').strip() or None
-        page = int(request.args.get('page', 1))
-        page_size = int(request.args.get('page_size', 20))
-
-        if page < 1:
-            page = 1
-        if page_size < 1 or page_size > 500:
-            page_size = 20
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                conditions = ["1=1"]
-                params = []
-
-                if keyword:
-                    conditions.append("(name LIKE %s OR contact_person LIKE %s OR phone LIKE %s)")
-                    like_val = f"%{keyword}%"
-                    params.extend([like_val, like_val, like_val])
-
-                if status is not None:
-                    conditions.append("status = %s")
-                    params.append(int(status))
-
-                where_clause = " AND ".join(conditions)
-
-                cursor.execute(f"SELECT COUNT(*) as total FROM logistics_providers WHERE {where_clause}", tuple(params))
-                total = cursor.fetchone()['total']
-
-                offset = (page - 1) * page_size
-                cursor.execute(f"""
-                    SELECT id, name, contact_person, phone, email, address, remark, status, created_at, updated_at
-                    FROM logistics_providers
-                    WHERE {where_clause}
-                    ORDER BY id DESC
-                    LIMIT %s OFFSET %s
-                """, tuple(params + [page_size, offset]))
-                rows = cursor.fetchall()
-
-                return jsonify({
-                    "status": "success",
-                    "data": {"list": rows, "total": total, "page": page, "page_size": page_size}
-                })
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 查询货代异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['GET'])
-@login_required
-@permission_required('logistics_providers:page')
-def get_provider(provider_id):
-    """查询单个货代详情"""
-    try:
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, name, contact_person, phone, email, address, remark, status, created_at, updated_at
-                    FROM logistics_providers WHERE id = %s
-                """, (provider_id,))
-                row = cursor.fetchone()
-
-                if not row:
-                    return jsonify({"status": "error", "message": "货代不存在"}), 404
-
-                return jsonify({"status": "success", "data": row})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 查询货代详情异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@logistics_bp.route('/logistics-providers', methods=['POST'])
-@login_required
-@permission_required('logistics_providers:create')
-def create_provider():
-    """创建货代"""
-    try:
-        data = request.get_json() or {}
-        name = data.get('name', '').strip()
-        if not name:
-            return jsonify({"status": "error", "message": "货代名称不能为空"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    INSERT INTO logistics_providers (name, contact_person, phone, email, address, remark, status)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    name,
-                    data.get('contact_person', '').strip() or None,
-                    data.get('phone', '').strip() or None,
-                    data.get('email', '').strip() or None,
-                    data.get('address', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                    data.get('status', 1)
-                ))
-                conn.commit()
-                new_id = cursor.lastrowid
-
-                return jsonify({"status": "success", "message": "创建成功", "data": {"id": new_id}})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 创建货代异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['PUT'])
-@login_required
-@permission_required('logistics_providers:edit')
-def update_provider(provider_id):
-    """更新货代"""
-    try:
-        data = request.get_json() or {}
-        name = data.get('name', '').strip()
-        if not name:
-            return jsonify({"status": "error", "message": "货代名称不能为空"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    UPDATE logistics_providers
-                    SET name=%s, contact_person=%s, phone=%s, email=%s, address=%s, remark=%s, status=%s
-                    WHERE id = %s
-                """, (
-                    name,
-                    data.get('contact_person', '').strip() or None,
-                    data.get('phone', '').strip() or None,
-                    data.get('email', '').strip() or None,
-                    data.get('address', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                    data.get('status', 1),
-                    provider_id
-                ))
-                conn.commit()
-
-                if cursor.rowcount == 0:
-                    return jsonify({"status": "error", "message": "货代不存在或无需更新"}), 404
-
-                return jsonify({"status": "success", "message": "更新成功"})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 更新货代异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@logistics_bp.route('/logistics-providers/batch-status', methods=['PUT'])
-@login_required
-@permission_required('logistics_providers:edit')
-def batch_update_provider_status():
-    """批量修改货代状态"""
-    try:
-        data = request.get_json() or {}
-        ids = data.get('ids', [])
-        status = data.get('status')
-
-        if not ids or not isinstance(ids, list):
-            return jsonify({"status": "error", "message": "请提供要修改的ID列表"}), 400
-        if status is None:
-            return jsonify({"status": "error", "message": "请提供目标状态"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                placeholders = ', '.join(['%s'] * len(ids))
-                sql = f"UPDATE logistics_providers SET status = %s WHERE id IN ({placeholders})"
-                cursor.execute(sql, tuple([int(status)] + [int(i) for i in ids]))
-                conn.commit()
-                return jsonify({
-                    "status": "success",
-                    "message": f"成功更新 {cursor.rowcount} 条记录",
-                    "data": {"affected": cursor.rowcount}
-                })
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Logistics] 批量更新货代状态异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['DELETE'])
-@login_required
-@permission_required('logistics_providers:delete')
-def delete_provider(provider_id):
-    """删除货代（有关联运单时禁止删除）"""
-    try:
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT COUNT(*) as cnt FROM logistics_waybills WHERE provider_id = %s", (provider_id,))
-                cnt = cursor.fetchone()['cnt']
-                if cnt > 0:
-                    return jsonify({"status": "error", "message": f"该货代存在 {cnt} 个运单，无法删除"}), 400
-
-                cursor.execute("DELETE FROM logistics_providers WHERE id = %s", (provider_id,))
-                conn.commit()
-
-                if cursor.rowcount == 0:
-                    return jsonify({"status": "error", "message": "货代不存在"}), 404
-
-                return jsonify({"status": "success", "message": "删除成功"})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 删除货代异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
 
 
 # ============================================================
 # 路由: 货代运单 列表 / 详情 / 新增 / 编辑 / 批量状态 / 删除
 # ============================================================
 
+
+# ============================================================
+# 工具: Excel 导入
+# ============================================================
+
+
+@logistics_bp.route('/logistics-providers', methods=['GET'])
+@login_required
+@permission_required('logistics_providers:page')
+def list_providers():
+    return providers.list_providers(request.args)
+
+
+@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['GET'])
+@login_required
+@permission_required('logistics_providers:page')
+def get_provider(provider_id):
+    return providers.get_provider(provider_id)
+
+
+@logistics_bp.route('/logistics-providers', methods=['POST'])
+@login_required
+@permission_required('logistics_providers:create')
+def create_provider():
+    return providers.create_provider(request.get_json)
+
+
+@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['PUT'])
+@login_required
+@permission_required('logistics_providers:edit')
+def update_provider(provider_id):
+    return providers.update_provider(request.get_json, provider_id)
+
+
+@logistics_bp.route('/logistics-providers/batch-status', methods=['PUT'])
+@login_required
+@permission_required('logistics_providers:edit')
+def batch_update_provider_status():
+    return providers.batch_update_provider_status(request.get_json)
+
+
+@logistics_bp.route('/logistics-providers/<int:provider_id>', methods=['DELETE'])
+@login_required
+@permission_required('logistics_providers:delete')
+def delete_provider(provider_id):
+    return providers.delete_provider(provider_id)
+
+
 @logistics_bp.route('/logistics-waybills', methods=['GET'])
 @login_required
 @permission_required('logistics_waybills:page')
 def list_waybills():
-    """查询运单列表（支持分页、搜索）"""
-    try:
-        provider_id = request.args.get('provider_id', '').strip() or None
-        status = request.args.get('status', '').strip() or None
-        keyword = request.args.get('keyword', '').strip() or None
-        waybill_no = request.args.get('waybill_no', '').strip() or None
-        page = int(request.args.get('page', 1))
-        page_size = int(request.args.get('page_size', 20))
-
-        if page < 1:
-            page = 1
-        if page_size < 1 or page_size > 500:
-            page_size = 20
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                conditions = ["1=1"]
-                params = []
-
-                if provider_id:
-                    conditions.append("wb.provider_id = %s")
-                    params.append(int(provider_id))
-
-                if status is not None:
-                    conditions.append("wb.status = %s")
-                    params.append(int(status))
-
-                if waybill_no:
-                    conditions.append("wb.waybill_no = %s")
-                    params.append(waybill_no)
-
-                if keyword:
-                    conditions.append(
-                        "(wb.waybill_no LIKE %s OR wb.shipment_id LIKE %s OR p.name LIKE %s OR wb.route_name LIKE %s)"
-                    )
-                    like_val = f"%{keyword}%"
-                    params.extend([like_val, like_val, like_val, like_val])
-
-                where_clause = " AND ".join(conditions)
-
-                cursor.execute(f"""
-                    SELECT COUNT(*) as total FROM logistics_waybills wb
-                    LEFT JOIN logistics_providers p ON wb.provider_id = p.id
-                    WHERE {where_clause}
-                """, tuple(params))
-                total = cursor.fetchone()['total']
-
-                offset = (page - 1) * page_size
-                cursor.execute(f"""
-                    SELECT wb.id, wb.waybill_no, wb.provider_id, p.name as provider_name,
-                           wb.shipment_id, wb.transport_type, wb.route_name,
-                           wb.departure_port, wb.destination_port, wb.destination_warehouse,
-                           wb.total_weight_kg, wb.total_volume_cbm, wb.total_cartons,
-                           wb.freight_cost_cny, wb.tax_cost_cny, wb.misc_cost_cny,
-                           wb.total_cost_cny, wb.cost_per_kg, wb.currency, wb.status,
-                           wb.ship_date, wb.eta_date, wb.arrival_date, wb.delivery_date,
-                           wb.tracking_url, wb.remark, wb.created_at, wb.updated_at
-                    FROM logistics_waybills wb
-                    LEFT JOIN logistics_providers p ON wb.provider_id = p.id
-                    WHERE {where_clause}
-                    ORDER BY wb.id DESC
-                    LIMIT %s OFFSET %s
-                """, tuple(params + [page_size, offset]))
-                rows = cursor.fetchall()
-
-                # 日期字段统一转 YYYY-MM-DD 字符串
-                date_fields = ['ship_date', 'eta_date', 'arrival_date', 'delivery_date']
-                for row in rows:
-                    for f in date_fields:
-                        val = row.get(f)
-                        if val is not None:
-                            row[f] = val.strftime('%Y-%m-%d') if hasattr(val, 'strftime') else str(val)[:10]
-
-                # 批量附加货件明细（SKU + 中文名 + 数量）
-                if rows:
-                    shipment_ids = [row['shipment_id'] for row in rows if row['shipment_id']]
-                    items = waybill_items(cursor, shipment_ids)
-                    for row in rows:
-                        row['items'] = items.get(row['shipment_id'], [])
-
-                return jsonify({
-                    "status": "success",
-                    "data": {"list": rows, "total": total, "page": page, "page_size": page_size}
-                })
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 查询运单异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return waybills.list_waybills(request.args)
 
 
 @logistics_bp.route('/logistics-waybills/<int:waybill_id>', methods=['GET'])
 @login_required
 @permission_required('logistics_waybills:page')
 def get_waybill(waybill_id):
-    """查询单个运单详情"""
-    try:
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT wb.id, wb.waybill_no, wb.provider_id, p.name as provider_name,
-                           wb.shipment_id, wb.transport_type, wb.route_name,
-                           wb.departure_port, wb.destination_port, wb.destination_warehouse,
-                           wb.total_weight_kg, wb.total_volume_cbm, wb.total_cartons,
-                           wb.freight_cost_cny, wb.tax_cost_cny, wb.misc_cost_cny,
-                           wb.total_cost_cny, wb.cost_per_kg, wb.currency, wb.status,
-                           wb.ship_date, wb.eta_date, wb.arrival_date, wb.delivery_date,
-                           wb.tracking_url, wb.remark, wb.created_at, wb.updated_at
-                    FROM logistics_waybills wb
-                    LEFT JOIN logistics_providers p ON wb.provider_id = p.id
-                    WHERE wb.id = %s
-                """, (waybill_id,))
-                row = cursor.fetchone()
-
-                if not row:
-                    return jsonify({"status": "error", "message": "运单不存在"}), 404
-
-                for f in ['ship_date', 'eta_date', 'arrival_date', 'delivery_date']:
-                    val = row.get(f)
-                    if val is not None:
-                        row[f] = val.strftime('%Y-%m-%d') if hasattr(val, 'strftime') else str(val)[:10]
-
-                return jsonify({"status": "success", "data": row})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 查询运单详情异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return waybills.get_waybill(waybill_id)
 
 
 @logistics_bp.route('/logistics-waybills', methods=['POST'])
 @login_required
 @permission_required('logistics_waybills:create')
 def create_waybill():
-    """创建运单"""
-    try:
-        data = request.get_json() or {}
-        waybill_no = data.get('waybill_no', '').strip() or None
-        provider_id = data.get('provider_id')
-
-        if provider_id is None:
-            return jsonify({"status": "error", "message": "货代ID不能为空"}), 400
-
-        shipment_id = data.get('shipment_id', '').strip()
-        if not shipment_id:
-            return jsonify({"status": "error", "message": "货件ID不能为空"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id FROM logistics_providers WHERE id = %s", (provider_id,))
-                if not cursor.fetchone():
-                    return jsonify({"status": "error", "message": "货代不存在"}), 400
-
-                fields = [
-                    'waybill_no', 'provider_id', 'shipment_id', 'transport_type', 'route_name',
-                    'departure_port', 'destination_port', 'destination_warehouse',
-                    'total_weight_kg', 'total_volume_cbm', 'total_cartons',
-                    'freight_cost_cny', 'tax_cost_cny', 'misc_cost_cny',
-                    'total_cost_cny', 'cost_per_kg', 'currency', 'status',
-                    'ship_date', 'eta_date', 'arrival_date', 'delivery_date',
-                    'tracking_url', 'remark'
-                ]
-                values = [
-                    waybill_no,
-                    int(provider_id),
-                    shipment_id,
-                    data.get('transport_type', 1),
-                    data.get('route_name', '').strip() or None,
-                    data.get('departure_port', '').strip() or None,
-                    data.get('destination_port', '').strip() or None,
-                    data.get('destination_warehouse', '').strip() or None,
-                    _val_or_none(data.get('total_weight_kg'), float),
-                    _val_or_none(data.get('total_volume_cbm'), float),
-                    _val_or_none(data.get('total_cartons'), int),
-                    _val_or_none(data.get('freight_cost_cny'), float),
-                    _val_or_none(data.get('tax_cost_cny'), float),
-                    _val_or_none(data.get('misc_cost_cny'), float),
-                    _val_or_none(data.get('total_cost_cny'), float),
-                    _val_or_none(data.get('cost_per_kg'), float),
-                    data.get('currency', '').strip() or None,
-                    data.get('status', 0),
-                    _parse_date(data.get('ship_date')),
-                    _parse_date(data.get('eta_date')),
-                    _parse_date(data.get('arrival_date')),
-                    _parse_date(data.get('delivery_date')),
-                    data.get('tracking_url', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                ]
-
-                placeholders = ', '.join(['%s'] * len(fields))
-                sql = f"INSERT INTO logistics_waybills ({', '.join(fields)}) VALUES ({placeholders})"
-                cursor.execute(sql, tuple(values))
-                conn.commit()
-                new_id = cursor.lastrowid
-
-                # 新建时已是最终状态，直接入账
-                new_status = data.get('status', 0)
-                if new_status == WAYBILL_STATUS_COMPLETED:
-                    _sync_waybill_expense(
-                        conn, waybill_no,
-                        float(data.get('total_cost_cny') or 0),
-                        WAYBILL_STATUS_COMPLETED
-                    )
-
-                return jsonify({"status": "success", "message": "创建成功", "data": {"id": new_id}})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Logistics] 创建运单异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return waybills.create_waybill(request.get_json)
 
 
 @logistics_bp.route('/logistics-waybills/<int:waybill_id>', methods=['PUT'])
 @login_required
 @permission_required('logistics_waybills:edit')
 def update_waybill(waybill_id):
-    """更新运单"""
-    try:
-        data = request.get_json() or {}
-        waybill_no = data.get('waybill_no', '').strip() or None
-        provider_id = data.get('provider_id')
-
-        if provider_id is None:
-            return jsonify({"status": "error", "message": "货代ID不能为空"}), 400
-
-        shipment_id = data.get('shipment_id', '').strip()
-        if not shipment_id:
-            return jsonify({"status": "error", "message": "货件ID不能为空"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id FROM logistics_providers WHERE id = %s", (provider_id,))
-                if not cursor.fetchone():
-                    return jsonify({"status": "error", "message": "货代不存在"}), 400
-
-                # 获取当前运单信息（旧状态、旧单号，用于状态变更判断）
-                cursor.execute("SELECT status, waybill_no FROM logistics_waybills WHERE id = %s", (waybill_id,))
-                old_row = cursor.fetchone()
-                if not old_row:
-                    return jsonify({"status": "error", "message": "运单不存在"}), 404
-                old_status = old_row['status']
-                old_waybill_no = old_row['waybill_no']
-
-                fields = [
-                    'waybill_no', 'provider_id', 'shipment_id', 'transport_type', 'route_name',
-                    'departure_port', 'destination_port', 'destination_warehouse',
-                    'total_weight_kg', 'total_volume_cbm', 'total_cartons',
-                    'freight_cost_cny', 'tax_cost_cny', 'misc_cost_cny',
-                    'total_cost_cny', 'cost_per_kg', 'currency', 'status',
-                    'ship_date', 'eta_date', 'arrival_date', 'delivery_date',
-                    'tracking_url', 'remark'
-                ]
-                values = [
-                    waybill_no,
-                    int(provider_id),
-                    shipment_id,
-                    data.get('transport_type', 1),
-                    data.get('route_name', '').strip() or None,
-                    data.get('departure_port', '').strip() or None,
-                    data.get('destination_port', '').strip() or None,
-                    data.get('destination_warehouse', '').strip() or None,
-                    _val_or_none(data.get('total_weight_kg'), float),
-                    _val_or_none(data.get('total_volume_cbm'), float),
-                    _val_or_none(data.get('total_cartons'), int),
-                    _val_or_none(data.get('freight_cost_cny'), float),
-                    _val_or_none(data.get('tax_cost_cny'), float),
-                    _val_or_none(data.get('misc_cost_cny'), float),
-                    _val_or_none(data.get('total_cost_cny'), float),
-                    _val_or_none(data.get('cost_per_kg'), float),
-                    data.get('currency', '').strip() or None,
-                    data.get('status', 0),
-                    _parse_date(data.get('ship_date')),
-                    _parse_date(data.get('eta_date')),
-                    _parse_date(data.get('arrival_date')),
-                    _parse_date(data.get('delivery_date')),
-                    data.get('tracking_url', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                ]
-
-                set_clause = ', '.join([f"{f} = %s" for f in fields])
-                sql = f"UPDATE logistics_waybills SET {set_clause} WHERE id = %s"
-                cursor.execute(sql, tuple(values + [waybill_id]))
-                conn.commit()
-
-                new_status = data.get('status', 0)
-
-                # 状态变更时同步支出记录
-                if old_status != new_status:
-                    wb_no = old_waybill_no or waybill_no
-                    if not wb_no:
-                        cursor.execute("SELECT waybill_no, total_cost_cny FROM logistics_waybills WHERE id = %s", (waybill_id,))
-                        row = cursor.fetchone()
-                        if row:
-                            wb_no = row['waybill_no']
-                            total_cost_cny = row['total_cost_cny']
-                        else:
-                            total_cost_cny = 0
-                    else:
-                        cursor.execute("SELECT total_cost_cny FROM logistics_waybills WHERE id = %s", (waybill_id,))
-                        cost_row = cursor.fetchone()
-                        total_cost_cny = float(cost_row['total_cost_cny'] or 0) if cost_row else 0
-                    _sync_waybill_expense(conn, wb_no, total_cost_cny, new_status)
-
-                return jsonify({"status": "success", "message": "更新成功"})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Logistics] 更新运单异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return waybills.update_waybill(request.get_json, waybill_id)
 
 
 @logistics_bp.route('/logistics-waybills/batch-status', methods=['PUT'])
 @login_required
 @permission_required('logistics_waybills:edit')
 def batch_update_waybill_status():
-    """批量修改运单状态"""
-    try:
-        data = request.get_json() or {}
-        ids = data.get('ids', [])
-        status = data.get('status')
-
-        if not ids or not isinstance(ids, list):
-            return jsonify({"status": "error", "message": "请提供要修改的ID列表"}), 400
-        if status is None:
-            return jsonify({"status": "error", "message": "请提供目标状态"}), 400
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                placeholders = ', '.join(['%s'] * len(ids))
-                int_ids = [int(i) for i in ids]
-                new_status = int(status)
-
-                sql = f"UPDATE logistics_waybills SET status = %s WHERE id IN ({placeholders})"
-                cursor.execute(sql, tuple([new_status] + int_ids))
-                conn.commit()
-
-                # 状态变更时同步支出记录
-                cursor.execute(f"""
-                    SELECT waybill_no, total_cost_cny FROM logistics_waybills WHERE id IN ({placeholders})
-                """, tuple(int_ids))
-                for row in cursor.fetchall():
-                    _sync_waybill_expense(conn, row['waybill_no'], row['total_cost_cny'], new_status)
-
-                return jsonify({
-                    "status": "success",
-                    "message": f"成功更新 {cursor.rowcount} 条记录",
-                    "data": {"affected": cursor.rowcount}
-                })
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Logistics] 批量更新运单状态异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return waybills.batch_update_waybill_status(request.get_json)
 
 
 @logistics_bp.route('/logistics-waybills/<int:waybill_id>', methods=['DELETE'])
 @login_required
 @permission_required('logistics_waybills:delete')
 def delete_waybill(waybill_id):
-    """删除运单"""
-    try:
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("DELETE FROM logistics_waybills WHERE id = %s", (waybill_id,))
-                conn.commit()
-
-                if cursor.rowcount == 0:
-                    return jsonify({"status": "error", "message": "运单不存在"}), 404
-
-                return jsonify({"status": "success", "message": "删除成功"})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 删除运单异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
-
-
-# ============================================================
-# 工具: Excel 导入
-# ============================================================
-
-def _find_header_row(ws):
-    """在 Excel 前 20 行中找非空单元格最多的行作为表头行"""
-    best_row = 1
-    best_cnt = 0
-    for row_idx in range(1, min(ws.max_row + 1, 20)):
-        row_values = [ws.cell(row=row_idx, column=col).value for col in range(1, ws.max_column + 1)]
-        cnt = sum(1 for v in row_values if v is not None and str(v).strip())
-        if cnt > best_cnt:
-            best_cnt = cnt
-            best_row = row_idx
-    return best_row
-
-
-def _parse_date(val):
-    """将各种日期值转为 'YYYY-MM-DD' 字符串，失败返回 None"""
-    if val is None:
-        return None
-    if isinstance(val, (datetime, date)):
-        return val.strftime('%Y-%m-%d')
-    s = str(val).strip()
-    if not s:
-        return None
-
-    date_formats = [
-        '%a, %d %b %Y %H:%M:%S %Z',  # 'Mon, 18 May 2026 00:00:00 GMT'
-        '%Y-%m-%dT%H:%M:%S',          # '2026-05-18T00:00:00'
-        '%Y-%m-%d %H:%M:%S',          # '2026-05-18 00:00:00'
-        '%Y/%m/%d',                    # '2026/05/18'
-        '%Y-%m-%d',                    # '2026-05-18'
-    ]
-    from datetime import datetime as dt
-    for fmt in date_formats:
-        try:
-            return dt.strptime(s.split('.')[0], fmt).strftime('%Y-%m-%d')
-        except (ValueError, TypeError):
-            continue
-
-    return s[:10]
-
-
-def _parse_num(val, cast=float):
-    """安全地将值转为数字，失败返回 None"""
-    if val is None or val == '':
-        return None
-    try:
-        return cast(val)
-    except (ValueError, TypeError):
-        return None
+    return waybills.delete_waybill(waybill_id)
 
 
 @logistics_bp.route('/logistics-waybills/import', methods=['POST'])
 @login_required
 @permission_required('logistics_waybills:import')
 def import_waybills():
-    """导入货代账单 Excel"""
-    try:
-        provider_id = request.form.get('provider_id', '').strip()
-        if not provider_id:
-            return jsonify({"status": "error", "message": "货代ID不能为空"}), 400
-
-        provider_id = int(provider_id)
-        file = request.files.get('file')
-        if not file:
-            return jsonify({"status": "error", "message": "请上传 Excel 文件"}), 400
-
-        filename = file.filename.lower()
-        if not filename.endswith(('.xlsx', '.xls')):
-            return jsonify({"status": "error", "message": "仅支持 .xlsx / .xls 格式"}), 400
-
-        wb = openpyxl.load_workbook(io.BytesIO(file.read()), data_only=True)
-        ws = wb.active
-
-        header_row_str = request.form.get('header_row', '').strip()
-        if provider_id not in _PROVIDER_COLUMN_MAPPINGS:
-            return jsonify({"status": "error", "message": f"货代 {provider_id} 未配置列映射，请联系管理员"}), 400
-        provider_cfg = _PROVIDER_COLUMN_MAPPINGS[provider_id]
-        index_map = provider_cfg['columns']
-
-        if header_row_str:
-            header_row = int(header_row_str)
-        else:
-            header_row = provider_cfg.get('header_row', 0) or _find_header_row(ws)
-        headers = [ws.cell(row=header_row, column=col).value for col in range(1, ws.max_column + 1)]
-
-        conn = _get_conn()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id FROM logistics_providers WHERE id = %s", (provider_id,))
-                if not cursor.fetchone():
-                    return jsonify({"status": "error", "message": "货代不存在"}), 400
-
-                import_count = 0
-                skip_count = 0
-                row_count = 0
-                for row_idx in range(header_row + 1, ws.max_row + 1):
-                    row_count += 1
-                    def get_cell(key):
-                        col = index_map.get(key)
-                        if col:
-                            return ws.cell(row=row_idx, column=col).value
-                        return None
-
-                    waybill_no = str(get_cell('waybill_no') or '').strip() or None
-                    shipment_id = str(get_cell('shipment_id') or '').strip() or None
-                    if not waybill_no and not shipment_id:
-                        skip_count += 1
-                        continue
-
-                    fields = [
-                        'waybill_no', 'provider_id', 'shipment_id', 'transport_type', 'route_name',
-                        'departure_port', 'destination_port', 'destination_warehouse',
-                        'total_weight_kg', 'total_volume_cbm', 'total_cartons',
-                        'freight_cost_cny', 'tax_cost_cny', 'misc_cost_cny',
-                        'total_cost_cny', 'cost_per_kg', 'currency', 'status',
-                        'ship_date', 'eta_date', 'arrival_date', 'delivery_date',
-                        'tracking_url', 'remark'
-                    ]
-                    values = [
-                        waybill_no,
-                        provider_id,
-                        shipment_id,
-                        _parse_num(get_cell('transport_type'), int) or 1,
-                        str(get_cell('route_name') or '').strip() or None,
-                        str(get_cell('departure_port') or '').strip() or None,
-                        str(get_cell('destination_port') or '').strip() or None,
-                        str(get_cell('destination_warehouse') or '').strip() or None,
-                        _parse_num(get_cell('total_weight_kg')),
-                        _parse_num(get_cell('total_volume_cbm')),
-                        _parse_num(get_cell('total_cartons'), int),
-                        _parse_num(get_cell('freight_cost_cny')),
-                        _parse_num(get_cell('tax_cost_cny')),
-                        _parse_num(get_cell('misc_cost_cny')),
-                        _parse_num(get_cell('total_cost_cny')),
-                        _parse_num(get_cell('cost_per_kg')),
-                        str(get_cell('currency') or '').strip() or None,
-                        _parse_num(get_cell('status'), int) or 0,
-                        _parse_date(get_cell('ship_date')),
-                        _parse_date(get_cell('eta_date')),
-                        _parse_date(get_cell('arrival_date')),
-                        _parse_date(get_cell('delivery_date')),
-                        str(get_cell('tracking_url') or '').strip() or None,
-                        str(get_cell('remark') or '').strip() or None,
-                    ]
-
-                    placeholders = ', '.join(['%s'] * len(fields))
-                    sql = f"INSERT INTO logistics_waybills ({', '.join(fields)}) VALUES ({placeholders})"
-                    cursor.execute(sql, tuple(values))
-                    import_count += 1
-
-                conn.commit()
-                return jsonify({
-                    "status": "success",
-                    "message": f"导入成功，共 {import_count} 条运单",
-                    "data": {
-                        "count": import_count,
-                        "header_row": header_row,
-                        "total_data_rows": row_count,
-                        "skipped_rows": skip_count,
-                        "mapped_columns": dict(index_map),
-                        "raw_headers": [str(h).strip() if h else '' for h in headers]
-                    }
-                })
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Logistics] 导入运单异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    return imports.import_waybills(request.form, request.files)

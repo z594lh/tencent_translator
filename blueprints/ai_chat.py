@@ -6,13 +6,12 @@ from blueprints.user_auth import login_required
 from blueprints.ai_http import response, protected
 from services.ai.conversations import conversation_queries
 from services.ai.tasks import chat_tasks
-from services.ai.plans import confirmations
+from services.ai.plans import confirmations, executions as plan_executions
 from services.ai.memory import history as natural_history
 from services.ai.tools import tool_activity
-from services.ai import database
 from services.ai.workspace import access
 from services.ai_chat import sessions,queue,images,streaming
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 
 ai_chat_bp=Blueprint('ai_chat',__name__,url_prefix='/api/ai-chat')
 
@@ -98,16 +97,7 @@ def authorize_record():
     if 'session_id' in values:
         personal_access.require(actor,values['session_id'])
         return
-    with database.transaction() as cur:
-        if 'task_id' in values:
-            cur.execute("SELECT conversation_id,task_type FROM ai_tasks WHERE id=%s AND task_type IN ('chat','execute')",
-                        (positive_id(values['task_id'],'任务'),))
-        else:
-            cur.execute("""SELECT t.conversation_id,t.task_type FROM ai_plans p
-                JOIN ai_tasks t ON t.id=p.task_id WHERE p.id=%s AND t.task_type='chat'""",
-                        (positive_id(values['plan_id'],'方案'),))
-        ref=cur.fetchone()
-    if not ref:raise DomainError('任务不可用',404)
+    ref = personal_access.record_reference(values)
     personal_access.require(actor,ref['conversation_id'])
     if request.method=='POST' and ref['task_type']=='execute':
         access.authorize(actor,'ai_chat:execute')
@@ -188,4 +178,4 @@ def decide_plan_actions(plan_id):
 @record
 def confirmed_execution_records(plan_id):
     """只读人工确认对应的完整原执行记录，查看不触发提交或平台回读。"""
-    return confirmations.records(plan_id)
+    return plan_executions.records(plan_id)

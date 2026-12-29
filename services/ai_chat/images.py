@@ -7,7 +7,7 @@ import re
 import uuid
 from services.ai.conversations import personal_access
 from PIL import Image,ImageOps
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 LIMIT=8*1024*1024
 

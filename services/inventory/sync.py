@@ -1,7 +1,7 @@
 """网页和定时任务共用同一批次。抓取期间只持有店铺命名锁。"""
 from datetime import datetime
 
-from services.notification_dispatcher import fire
+from services.notifications.events import fire
 from . import client, repository
 
 

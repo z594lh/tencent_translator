@@ -2,8 +2,8 @@
 from services.ai import database
 import json
 from services.ai.core.codec import dumps
-from services import operation_identity
-from services.listing_performance.common import DomainError
+from services.permissions import identity as operation_identity
+from core.validation import DomainError
 
 
 def serialize(row):

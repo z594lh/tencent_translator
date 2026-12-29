@@ -4,10 +4,10 @@
 from functools import wraps
 from flask import Blueprint, request, jsonify, current_app
 from blueprints.user_auth import login_required
-from services.baidu_translator import translate, translate_image, TranslationError
-from services.geminiAi import (
+from services.translation.baidu import translate, translate_image, TranslationError
+from services.images.gemini import get_translation_prompt
+from integrations.images.gemini import (
     generate_ai_response,
-    get_translation_prompt,
     generate_ai_img_response,
 )
 

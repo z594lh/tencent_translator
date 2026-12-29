@@ -4,7 +4,7 @@ from services.ai import database
 from services.ai.core.codec import digest
 from services.ai.prompts.language import text
 from services.ai.tools import data
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from .domains import QUERIES
 
 MAX_ROWS = 10000

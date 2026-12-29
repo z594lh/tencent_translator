@@ -7,7 +7,8 @@ sys.path.insert(0, PROJECT_ROOT)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
-from scripts.cron import _now_str, fetch_and_save_exchange_rate
+from core.time import local_timestamp as _now_str
+from services.costing.exchange_rates import fetch_and_save_exchange_rate
 
 
 def run():

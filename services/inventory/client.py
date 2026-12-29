@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone
 
 import requests
-from services.shop_service import get_sp_api_client
+from services.shops.clients import get_sp_api_client
 
 
 class InventoryError(RuntimeError):

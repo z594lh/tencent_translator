@@ -1,12 +1,12 @@
 """共享AI持久队列：人工分析、每日优化、确认执行按同ASIN先后串行。"""
+from services.ai.tasks.lease import fence, require_running
 from services.ai import database
 from services.ai.workspace import run_ledger
 import json
-import re
 import uuid
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.conversations import conversation_store as messages
-from services.ai.core.codec import dumps, digest
+from services.ai.core.codec import dumps
 
 TERMINAL={'completed','failed','unknown','cancelled'}
 
@@ -55,13 +55,13 @@ def health():
 
 def checked_task(task_id):
     """按真实会话范围回查任务，知道编号不能跨账户读取。"""
-    from services.ai.conversations.conversation_queries import require_session
+    from services.ai.conversations.scope import require_session
     with database.transaction() as cur:
         cur.execute('SELECT * FROM ai_tasks WHERE id=%s',(positive_id(task_id,'任务'),))
         task=cur.fetchone()
     if not task:raise DomainError('交互任务不存在',404)
     if task['conversation_id'] is None and task['task_type']=='daily':
-        from services.ai.conversations.conversation_queries import managed_identity
+        from services.ai.conversations.scope import managed_identity
         managed,identity=managed_identity(task['managed_id'])
         if messages.scope(identity)[1]!=task['scope_key']:raise DomainError('任务账户范围已变化',409)
         return task,None,managed
@@ -101,22 +101,6 @@ def public(task,current=None):
 def get(task_id):
     """只读任务状态；刷新不会重复收费或恢复未知请求。"""
     return public(checked_task(task_id)[0])
-
-
-def fence(cur,task_id,owner,allow_stop=False):
-    """每次调用/落库前核对租约和代次，迟到消费者不能覆盖新结果。"""
-    cur.execute('SELECT id,conversation_id,status,owner_token,stop_requested,lease_until>UTC_TIMESTAMP(3) lease_valid FROM ai_tasks WHERE id=%s FOR UPDATE',(task_id,))
-    row=cur.fetchone()
-    if not row or row['status']!='running' or row['owner_token']!=owner or not row['lease_valid']:raise DomainError('任务租约失效，已停止后续步骤；请核对原调用记录',409)
-    if row['stop_requested'] and not allow_stop:raise DomainError('用户请求停止后续分析；已发生调用仍可能计费',409)
-    return row
-
-
-def require_running(task,stopping):
-    """在收费和真实执行前核对当前租约与消费者退出信号。"""
-    with database.transaction(True) as cur:
-        fence(cur,task['id'],task['owner_token'])
-    if stopping and stopping():raise DomainError('消费者正在停止，未启动后续操作',409)
 
 
 def phase(task_id,owner,name,note):

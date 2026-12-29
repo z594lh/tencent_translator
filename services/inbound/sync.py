@@ -1,8 +1,9 @@
 """定时任务与网页共用的只读采集流程。"""
 from contextlib import closing
 
-from services.mysql_service import get_db_connection
-from services.shop_service import get_shop_by_id, get_sp_api_client
+from core.database import get_db_connection
+from services.shops.repository import get_shop_by_id
+from services.shops.clients import get_sp_api_client
 from .client import InboundAPI
 from .repository import header, replace_snapshot, utc
 

@@ -2,7 +2,7 @@
 from datetime import timedelta
 from services.ai.actions import registry, policy
 from services.ai.prompts.language import text
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 REQUIRED = {'ai_approvals:view', 'ai_approvals:approve', 'ai_chat:execute'}
 TTL_HOURS = 24

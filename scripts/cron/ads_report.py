@@ -21,11 +21,11 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 import argparse
 from datetime import datetime, timedelta
 from services.business_reports.calendar import closed_day
-from scripts.cron import _now_str
+from core.time import local_timestamp as _now_str
 
 
 def run_ads_daily(date_str=None, start=None, end=None):
-    from services.report_generator import generate_advertising_daily
+    from services.advertising.reports.daily import generate_advertising_daily
 
     if start and end:
         dates = []

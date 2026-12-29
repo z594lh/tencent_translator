@@ -1,7 +1,7 @@
 """AI运营售价资料，复用统一成本/售价公式，只读，不刷新API或重算历史利润。"""
 from services.ai.prompts.language import text as model_text
 from decimal import Decimal
-from services import profit_calculator as calculator
+from services.costing import profit as calculator
 from services import selling_prices
 
 

@@ -2,7 +2,7 @@
 from datetime import datetime
 import json
 from services.ai.database import transaction
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.core.codec import digest, dumps
 from services.ai.conversations.protocol import native_prompt, LEGACY_MESSAGE
 

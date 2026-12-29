@@ -1,7 +1,7 @@
 """仓储费页面及AI工具的只读数据访问，不在查询时触发报告同步。"""
 import json
 import pymysql
-from services import storage_analysis_repository as reports
+from services.storage_fees import analysis_repository as reports
 
 
 def read(shop_id, start, end):

@@ -4,7 +4,7 @@ from decimal import Decimal
 from services.ai import database
 from services.ai.core.codec import digest, dumps
 from services.ai.prompts import language
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from .registry import ACTIONS, LEGACY, defaults
 
 LIMITED = {'listing_price_update','ads_budget_update','ads_bid_update'}

@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
 from services.listing_performance import ownership_repository
-from services.sku_inventory_decision import attach_decisions
+from services.inventory.decisions import attach_decisions
 from . import metrics, replenishment, snapshots, settings, repository
 
 SORTS = {'unit_cost','last_sale_date','current_stock','inbound_qty','reserved_total','unfulfillable_total','sales_7d','sales_14d',

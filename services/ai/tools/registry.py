@@ -2,7 +2,7 @@
 from services.ai import database
 from services.ai.tools import catalog
 import pymysql
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from services.ai.tools.specs import definitions
 from services.ai.tools.guides import describe
 from services.ai.prompts import language

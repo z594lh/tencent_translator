@@ -6,8 +6,8 @@ import hmac
 import os
 from functools import wraps
 from flask import current_app, jsonify, request
-from services import sellersprite_common as service
-from services.sellersprite_portal import PortalError
+from services.sellersprite import common as service
+from services.sellersprite.portal import PortalError
 
 
 def machine_api(function):

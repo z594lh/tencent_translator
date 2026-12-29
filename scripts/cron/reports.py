@@ -19,13 +19,15 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 import argparse
 from datetime import datetime, timedelta
 from services.business_reports import calendar, changes
-from services.mysql_service import get_db_connection
-from scripts.cron import _now_str
-import services.notification_handlers  # noqa: F401 注册事件处理器
+from core.database import get_db_connection
+from core.time import local_timestamp as _now_str
+import services.notifications.handlers  # noqa: F401 注册事件处理器
 
 
 def run_daily(start=None, end=None):
-    from services.report_generator import generate_business_daily, generate_sku_sales, generate_inventory_turnover
+    from services.business_reports.daily import generate_business_daily
+    from services.business_reports.sku_sales import generate_sku_sales
+    from services.business_reports.turnover import generate_inventory_turnover
     now_str = _now_str()
     today = calendar.closed_day()
     if bool(start) != bool(end) or (start and (start>end or calendar.as_day(end)>today)):

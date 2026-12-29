@@ -5,7 +5,7 @@ from functools import wraps
 from flask import Blueprint, jsonify, request
 from blueprints.user_auth import login_required
 from blueprints.permissions import require_permission
-from services import ui_config_service as service
+from services.settings import ui as service
 
 ui_config_bp = Blueprint('ui_config', __name__, url_prefix='/api')
 logger = logging.getLogger(__name__)

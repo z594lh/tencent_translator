@@ -10,7 +10,7 @@ from services.ai.plans import plan_store, execution_store, platform_operations a
 from services.ai.core.codec import digest, dumps
 from services.ai.commerce.metrics import ADS_FIELDS, SKU_FIELDS, totals, ratios
 from services.ai.plans.observation_status import review_due
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 BJ=timezone(timedelta(hours=8))
 SOURCE_ZONE=US_ZONE

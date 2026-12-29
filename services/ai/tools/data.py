@@ -1,29 +1,15 @@
 """工具只读数据适配：复用本地归档、完整词组与历史来源，不包含提示词或会话首包。"""
+from services.ai.core.payload import MAX_DATA_BYTES, size, fit
 from services.ai import database
 from services.ai.prompts.language import text as model_text
 
 from copy import deepcopy
-from services.listing_performance.common import DomainError
-from services.ai.plans import plan_contract, plan_store, management_context
+from core.validation import DomainError
+from services.ai.plans import plan_store, management_context
 from services.ai.core.codec import dumps, digest
 
 # 1000是条数上限，不承诺无限上下文；完整对象按预算分页，绝不截断单条字段。
-MAX_DATA_BYTES = 96000
 WINDOWS = ('all','daily','d1','d3','d7','p7','d14','p14','d30','p30')
-
-def size(value):
-    """计算实际UTF8序列化字节数，不把它冒充token用量。"""
-    return len(dumps(value).encode('utf8'))
-
-
-def fit(rows,budget):
-    """二分选择能完整放入预算的前缀，避免1000对象逐条反复序列化。"""
-    low,high=0,len(rows)
-    while low<high:
-        middle=(low+high+1)//2
-        if size(rows[:middle])<=budget:low=middle
-        else:high=middle-1
-    return rows[:low]
 
 
 def brief(value, ref):

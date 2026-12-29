@@ -2,7 +2,7 @@
 from services.business_reports.calendar import ORDER_STORAGE
 from datetime import datetime, timedelta, timezone
 
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from .accounts import locked_account
 from .client import FinanceClient
 from .daily_build import rebuild

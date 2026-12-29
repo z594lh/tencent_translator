@@ -2,7 +2,7 @@
 from services.ai.prompts.language import text as model_text
 
 from copy import deepcopy
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.plans import plan_contract
 from services.ai.core.codec import digest
 
@@ -16,12 +16,12 @@ def review_scope(ctx,args):
     mentioned={r.get('execution_id') for r in reviews if isinstance(r,dict) and isinstance(r.get('execution_id'),str)}
     if ctx.purpose!='daily':
         # 新增行动用内容生成独立资源编号，复盘不能只按模板编号过滤。
-        from services.ai.actions import candidates
+        from services.ai.actions import candidates as ad_candidates
         for action in actions:
             if not isinstance(action,dict) or not isinstance(action.get('ref'),str):continue
             template=ctx.data.get('ad_candidates',{}).get(action['ref'])
             if template:
-                try:refs.add(candidates.resolve(template,action.get('after'))['ref'])
+                try:refs.add(ad_candidates.resolve(template,action.get('after'))['ref'])
                 except DomainError:pass
         for field in ('observations','pending_executions'):
             management[field]=[r for r in management.get(field,[]) if r['ref'] in refs or str(r['execution_id']) in mentioned]

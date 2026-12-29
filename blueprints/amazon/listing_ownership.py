@@ -11,7 +11,8 @@ from functools import wraps
 from flask import Blueprint, Response, jsonify, request
 from blueprints.user_auth import login_required, permission_required
 from services.listing_performance import ownership_service as service
-from services.listing_performance.common import DomainError, require_enabled, positive_id, json_data
+from core.validation import DomainError, positive_id
+from services.listing_performance.common import require_enabled, json_data
 import json
 import logging
 

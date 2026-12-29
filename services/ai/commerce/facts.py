@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 
-from services.listing_performance.common import DomainError, parse_date, positive_id
+from core.validation import DomainError, positive_id
+from core.time import parse_date
 from services.ai.commerce import repository as repo
 from services.business_dictionary import DictionaryMapping
 from services.ai.commerce.metrics import ADS_FIELDS, SKU_FIELDS, dates, group_reports, ratios, select_details, summarize, totals, windows

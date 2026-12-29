@@ -1,7 +1,8 @@
 """按场景调用模型→契约校验；已支持行动由正式接口执行。"""
 from services.ai import database
 from services.ai.prompts.language import text as model_text
-from services.ai.prompts.language import bind, freeze_build, refresh_hashes
+from services.ai.prompts.language import bind, refresh_hashes
+from services.ai.prompts.freeze import freeze_build
 from services.ai.prompts import prompt_settings
 from services.ai.tools.snapshots import ProductSnapshot
 from services.ai.workspace import products
@@ -10,7 +11,7 @@ from services.ai.tasks.schedule import LockBusy
 from services.ai.providers import registry as models
 from contextlib import contextmanager
 import re
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.commerce import facts, dataset
 from services.ai.plans import plan_contract, plan_store, platform_operations as interfaces
 from services.ai.providers import contracts as plan_provider

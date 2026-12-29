@@ -5,7 +5,7 @@ from decimal import Decimal
 import pymysql
 from services.ai import database
 from services.ai.core.codec import digest
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from .records import BJ,read,policies
 from .pricing import quote,tariff
 

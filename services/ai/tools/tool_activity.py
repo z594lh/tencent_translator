@@ -3,7 +3,7 @@ from services.ai import database
 import json
 from collections import Counter,defaultdict
 from datetime import timezone
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from services.ai.core.codec import dumps
 from services.ai.tools.specs import definitions, READ_TOOLS
 
@@ -144,7 +144,7 @@ def rounds(rows):
 
 def detail(session_id,message_id):
     """根据所属会话的原消息绑定读取完整轮次，防跨范围读取和聊天分页缺轮。"""
-    from services.ai.conversations.conversation_queries import require_session
+    from services.ai.conversations.scope import require_session
     session,_=require_session(session_id)
     with database.transaction() as cur:
         cur.execute('SELECT task_id,plan_id FROM ai_messages WHERE id=%s AND conversation_id=%s',(positive_id(message_id,'消息'),session['id']));anchor=cur.fetchone()

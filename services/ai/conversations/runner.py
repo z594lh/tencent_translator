@@ -5,7 +5,7 @@ from . import runtime
 from contextlib import ExitStack
 from services.ai.providers import registry as models
 from datetime import timedelta
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.tasks import chat_tasks as tasks, schedule
 from services.ai.plans import plan_store, plans
 from services.ai.conversations import conversation_store, conversation

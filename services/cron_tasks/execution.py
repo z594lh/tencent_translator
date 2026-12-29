@@ -66,7 +66,7 @@ class SafeLog:
 
 def _validate_manual(row, instance):
     from services.cron_tasks.service import manual_gate
-    from services.permissions_service import get_user_permission_codes
+    from services.permissions.catalog import get_user_permission_codes
     discovery = manual_gate()
     task = catalog.get_task(row['task_id'])
     if not task.manual or not any(t['task_id'] == task.id and t['managed'] for t in discovery['tasks']):

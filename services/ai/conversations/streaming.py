@@ -1,7 +1,7 @@
 """按当前租约合并发布可见的回答片段，不推送工具参数。"""
 import time
 from services.ai import database
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def progress(task):

@@ -6,8 +6,8 @@ from functools import partial, wraps
 from flask import Blueprint, current_app, jsonify, request
 from blueprints.user_auth import login_required, permission_required
 from services.cron_tasks.execution import resource_guard
-from services.permissions_service import get_user_permission_codes
-from services.mysql_service import get_db_connection
+from services.permissions.catalog import get_user_permission_codes
+from core.database import get_db_connection
 from services.inventory import queries, settings, repository, sync
 from services.inventory.client import InventoryError
 

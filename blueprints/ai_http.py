@@ -5,7 +5,7 @@ import pymysql
 from blueprints.user_auth import login_required
 from services.ai.workspace import access
 from services.ai.core.codec import dumps
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def response(value, status=200):

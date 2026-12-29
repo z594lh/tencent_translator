@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from dotenv import load_dotenv
 load_dotenv(ROOT / '.env', override=False)
-from services.keyword_translation_service import run_due, check_readiness, failure_details
+from services.translation.keywords import run_due, check_readiness, failure_details
 
 
 def run(check_only=False):

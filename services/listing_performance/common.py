@@ -7,23 +7,12 @@ day_bounds返回左闭右开区间，不能把订单源固定UTC-7存储时间�
 """
 import hashlib
 import json
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta
+from core.time import utc_now, parse_date, day_bounds
+from core.validation import DomainError, positive_id
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from services.listing_performance.configuration import flag, value as configured_value
-
-
-class DomainError(Exception):
-    """可安全返回HTTP调用方的业务异常，携带message与status。
-
-    与SQL/系统异常区分，响应包装只直接展示这类明确业务提示。
-    """
-    def __init__(self, message, status=400):
-        """创建可安全返回前端的业务异常。
-
-        message为业务提示，status为HTTP状态码，默认400；不承载敏感SQL或凭证。"""
-        super().__init__(message)
-        self.status = status
 
 
 def enabled():
@@ -39,34 +28,6 @@ def require_enabled():
     用于HTTP响应包装，避免功能未部署时继续访问新业务表。"""
     if not enabled():
         raise DomainError('Listing 归属与绩效功能尚未启用', 503)
-
-
-def positive_id(value, name):
-    """把value校验为正整数ID并返回int。
-
-    name用于错误提示；拒绝布尔值、非整数表示及零/负数，不访问数据库。"""
-    if isinstance(value, bool):
-        raise DomainError(f'{name} 必须是正整数')
-    try:
-        result = int(str(value))
-    except (ValueError, TypeError):
-        raise DomainError(f'{name} 必须是正整数') from None
-    if result <= 0:
-        raise DomainError(f'{name} 必须是正整数')
-    return result
-
-
-def parse_date(value):
-    """校验严格YYYY-MM-DD字符串并返回date。
-
-    不接受时间部分或非标准日期；非法输入抛出400业务异常。"""
-    try:
-        result = date.fromisoformat(str(value))
-        if result.isoformat() != value:
-            raise ValueError()
-        return result
-    except (ValueError, TypeError):
-        raise DomainError('日期必须为 YYYY-MM-DD') from None
 
 
 def configured_marketplaces():
@@ -114,24 +75,6 @@ def market_config(marketplace_id):
         return config
     except (KeyError, ValueError, TypeError, ZoneInfoNotFoundError):
         raise DomainError('PERFORMANCE_MARKETPLACES 配置无效', 503) from None
-
-
-def utc_now():
-    """返回当前UTC时间，移除tzinfo以适配MySQL DATETIME。
-
-    返回值仍表示UTC，不是服务器本地时间。"""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
-
-
-def day_bounds(day, tz):
-    """将业务日day和IANA时区tz转换为UTC起止时间元组。
-
-    区间为[start,end)，分别按两天本地零点转换，因此适应夏令时23/25小时日。
-    返回无tzinfo的UTC datetime，不读写数据库。"""
-    zone = ZoneInfo(tz)
-    start = datetime.combine(day, time.min, zone).astimezone(timezone.utc).replace(tzinfo=None)
-    end = datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(timezone.utc).replace(tzinfo=None)
-    return start, end
 
 
 def effective_time(day, tz, now=None):

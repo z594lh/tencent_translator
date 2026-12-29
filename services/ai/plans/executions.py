@@ -3,10 +3,10 @@ from services.ai import database
 from contextlib import contextmanager
 from datetime import datetime
 import re
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.plans import plan_store, execution_store as store, platform_operations as interfaces, execution_diagnostics
-from services.operation_identity import ai_operation
-from services import operation_identity
+from services.permissions.identity import ai_operation
+from services.permissions import identity as operation_identity
 from services.ai.commerce.catalog import REPORT_PLACEMENTS
 from services.ai.commerce.metrics import ADS_FIELDS, totals, ratios
 
@@ -277,3 +277,10 @@ def verify(execution_id):
                 status = record['status']
             with database.transaction(True) as cur: store.verified(cur, execution_id, status, result)
         return read_record(execution_id)
+
+
+def records(plan_id,daily=False):
+    """按原人工建议范围读取完整执行回执/基线，仅点击详情加载，不轮询整份资料。"""
+    from services.ai.plans import confirmations
+    plan,task,session,managed=confirmations.source(plan_id,daily)
+    return {'plan':{'id':plan['id'],'asin':plan['asin']},'list':history(plan['id'])['list']}

@@ -1,7 +1,7 @@
 """AI商品目录：当前负责人、筛选选项及分页，始终叠加原商品访问范围。"""
 from services.ai import database
 from datetime import datetime,timezone
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from services.ai.workspace import products, access
 
 OWNERS='''LEFT JOIN (

@@ -5,7 +5,7 @@ from services.ai.plans import plans
 from services.ai.prompts import prompt_settings
 from services.ai import tools
 from services.ai.tools import catalog
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from . import streaming
 from services.ai.providers import registry as models
 from services.ai.tools.snapshots import ProductSnapshot

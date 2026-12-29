@@ -1,7 +1,7 @@
 """原生工具调用任务；长期上下文仅问答，工具数据只在本任务循环内回传。"""
 from services.ai import database
 from services.ai.approvals import feedback
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.prompts.language import text as model_text
 from services.ai.prompts import language
 

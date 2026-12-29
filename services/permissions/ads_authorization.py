@@ -27,8 +27,12 @@ def issue(actor, shop, lifetime):
 
 
 def _authorized(cur, entry, lock=False):
-    cur.execute('''SELECT id,shop_name,credential_group_id,seller_id,region,marketplace_id FROM amazon_shops
-                   WHERE id=%s AND status=1''' + (' FOR UPDATE' if lock else ''), (entry['shop_id'],))
+    cur.execute('''SELECT s.id,s.shop_name,s.credential_group_id,s.seller_id,s.region,s.marketplace_id
+                   FROM amazon_shops s
+                   JOIN amazon_credential_groups g ON g.id=s.credential_group_id AND g.status=1
+                   WHERE s.id=%s AND s.status=1
+                     AND COALESCE(TRIM(g.ads_client_id),'') <> ''
+                     AND COALESCE(TRIM(g.ads_client_secret),'') <> '' ''' + (' FOR UPDATE' if lock else ''), (entry['shop_id'],))
     shop = cur.fetchone()
     if not shop or _scope(shop) != entry['shop_scope']:
         return None

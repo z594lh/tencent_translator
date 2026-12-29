@@ -3,10 +3,10 @@ from datetime import date
 from decimal import Decimal
 import re
 
-from services import storage_analysis_repository as repo
-from services.storage_analysis_reports import valid_month
-from services.storage_cost_analysis import complete_monthly_rows, fee_group, money, dec, sum_known
-from services.fba_storage_fee_report_service import month_window
+from services.storage_fees import analysis_repository as repo
+from services.storage_fees.analysis_reports import valid_month
+from services.storage_fees.analysis import complete_monthly_rows, fee_group, money, dec, sum_known
+from services.storage_fees.trend import month_window
 from . import repository
 from .sorting import sort_rows, currencies
 from .estimates import native_estimate

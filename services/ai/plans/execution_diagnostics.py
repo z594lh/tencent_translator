@@ -13,7 +13,7 @@ def capture(error, stage, execution_id):
     for frame in traceback.extract_tb(error.__traceback__):
         try: path = Path(frame.filename).resolve().relative_to(ROOT).as_posix()
         except ValueError: continue
-        if not path.startswith(('services/', 'blueprints/', 'scripts/cron/')): continue
+        if not path.startswith(('services/', 'blueprints/', 'scripts/cron/', 'core/', 'integrations/')): continue
         locations.append(f'{path}:{frame.lineno}:{frame.name}')
     code = error.args[0] if error.args and type(error.args[0]) is int else None
     hints = {1054: '数据库字段与查询不一致，请核对当前Schema和查询关联',

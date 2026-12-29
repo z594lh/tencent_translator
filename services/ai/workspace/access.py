@@ -1,7 +1,7 @@
 """AI工作区显式权限及商品归属；后台同样复核，不依赖菜单可见性。"""
 from services.ai import database
-from services.permissions_service import get_user_permission_codes
-from services.listing_performance.common import DomainError
+from services.permissions.catalog import get_user_permission_codes
+from core.validation import DomainError
 
 
 def authorize(actor,permission='ai_chat:use'):

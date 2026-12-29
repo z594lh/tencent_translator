@@ -6,10 +6,10 @@ from blueprints.sellersprite_common import machine_api, json_object, bounded_int
 from blueprints.sellersprite_common import response, payload
 from blueprints.user_auth import login_required
 from blueprints.permissions import require_permission
-from services import sellersprite_competitors as service
-from services import sellersprite_competitor_view as view
-from services.sellersprite_common import PipelineError, MAX_FILE_SIZE
-from services.sellersprite_portal import PortalError
+from services.sellersprite import competitors as service
+from services.sellersprite import competitor_view as view
+from services.sellersprite.common import PipelineError, MAX_FILE_SIZE
+from services.sellersprite.portal import PortalError
 
 competitors_bp=Blueprint('sellersprite_competitors',__name__,url_prefix='/api')
 

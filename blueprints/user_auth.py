@@ -3,16 +3,15 @@
 """
 import os
 import uuid
-from flask import Blueprint, request, jsonify, current_app
-from datetime import datetime, timedelta
-import hashlib
-import secrets
-from functools import wraps
+from flask import Blueprint, request, jsonify
+from datetime import datetime
+from core.auth import require_login, require_permission
+from services.permissions.sessions import get_user_by_token
 from dotenv import load_dotenv
 
-# 导入数据库连接
-from services.mysql_service import get_db_connection
-from services.permissions_service import get_user_permission_codes
+from services.permissions import accounts
+from services.permissions.accounts import ALLOWED_PROFILE_FIELDS
+from services.permissions.catalog import get_user_permission_codes
 
 # 创建 Blueprint
 auth_bp = Blueprint('auth', __name__, url_prefix='/api/user')
@@ -27,19 +26,6 @@ os.makedirs(AVATAR_UPLOAD_DIR, exist_ok=True)
 
 # 允许的图片格式
 ALLOWED_IMAGE_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
-
-# 允许修改的用户资料字段
-ALLOWED_PROFILE_FIELDS = ['nickname', 'email', 'phone', 'bio']
-
-
-def hash_password(password):
-    """使用 SHA256 加密密码"""
-    return hashlib.sha256(password.encode('utf-8')).hexdigest()
-
-
-def generate_token():
-    """生成安全的登录令牌"""
-    return secrets.token_urlsafe(32)
 
 
 def _allowed_image(filename):
@@ -89,58 +75,12 @@ def _delete_avatar_file(avatar_url):
         print(f"[Auth] 删除旧头像失败 {avatar_url}: {e}")
 
 
-def get_user_by_token(token):
-    """根据登录令牌获取用户信息"""
-    if not token:
-        return None
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT id, uuid, username, nickname, status,
-                       avatar, email, phone, bio,
-                       last_login_at, created_at
-                FROM users
-                WHERE login_token = %s AND token_expire > NOW() AND status = 1 AND account_type = 'human'
-            """, (token,))
-            return cursor.fetchone()
-    finally:
-        conn.close()
-
-
 def login_required(f):
-    """登录验证装饰器"""
-    @wraps(f)
-    def decorated_function(*args, **kwargs):
-        token = request.headers.get('Authorization')
-        if token and token.startswith('Bearer '):
-            token = token[7:]
-        if not token:
-            return jsonify({"status": "error", "message": "请先登录"}), 401
-        user = get_user_by_token(token)
-        if not user:
-            return jsonify({"status": "error", "message": "登录已过期，请重新登录"}), 401
-        request.current_user = user
-        return f(*args, **kwargs)
-    return decorated_function
+    return require_login(f, lambda token: get_user_by_token(token))
 
 
 def permission_required(code):
-    """权限校验装饰器（需配合 @login_required 使用）
-     用法: @permission_required('transactions:create')
-    """
-    def decorator(f):
-        @wraps(f)
-        def decorated_function(*args, **kwargs):
-            user = getattr(request, 'current_user', None)
-            if not user:
-                return jsonify({"status": "error", "message": "请先登录"}), 401
-            codes = get_user_permission_codes(user['id'])
-            if code not in codes:
-                return jsonify({"status": "error", "message": "无权限执行此操作"}), 403
-            return f(*args, **kwargs)
-        return decorated_function
-    return decorator
+    return require_permission(code, lambda uid: get_user_permission_codes(uid))
 
 
 # ============== 用户注册接口 ==============
@@ -169,36 +109,7 @@ def user_register():
         if len(password) < 6:
             return jsonify({"status": "error", "message": "密码长度至少6个字符"}), 400
 
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 检查用户名是否已存在
-                cursor.execute("SELECT id FROM users WHERE username = %s", (username,))
-                if cursor.fetchone():
-                    return jsonify({"status": "error", "message": "用户名已被注册"}), 409
-
-                # 生成用户UUID和加密密码
-                user_uuid = str(uuid.uuid4())
-                hashed_pwd = hash_password(password)
-
-                # 插入新用户
-                cursor.execute("""
-                    INSERT INTO users (uuid, username, password, nickname, status)
-                    VALUES (%s, %s, %s, %s, 1)
-                """, (user_uuid, username, hashed_pwd, nickname or username))
-                conn.commit()
-
-                return jsonify({
-                    "status": "success",
-                    "message": "注册成功",
-                    "data": {
-                        "uuid": user_uuid,
-                        "username": username,
-                        "nickname": nickname or username
-                    }
-                }), 201
-        finally:
-            conn.close()
+        return accounts.register(username, password, nickname)
 
     except Exception as e:
         print(f"注册异常: {str(e)}")
@@ -224,65 +135,8 @@ def user_login():
         if not username or not password:
             return jsonify({"status": "error", "message": "用户名和密码不能为空"}), 400
 
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 查询用户
-                cursor.execute("""
-                    SELECT id, uuid, username, nickname, password, status, account_type,
-                           avatar, email, phone, bio
-                    FROM users WHERE username = %s
-                """, (username,))
-                user = cursor.fetchone()
-
-                if not user:
-                    return jsonify({"status": "error", "message": "用户名或密码错误"}), 401
-
-                if user['account_type'] != 'human':
-                    return jsonify({"status": "error", "message": "AI 系统账号不支持登录"}), 403
-                if user['status'] != 1:
-                    return jsonify({"status": "error", "message": "账号已被禁用"}), 403
-
-                # 验证密码
-                if hash_password(password) != user['password']:
-                    return jsonify({"status": "error", "message": "用户名或密码错误"}), 401
-
-                # 生成登录令牌 (30天有效期)
-                token = generate_token()
-                expire_time = datetime.now() + timedelta(days=30)
-
-                # 更新登录信息
-                ip = request.headers.get('X-Forwarded-For', request.remote_addr)
-                cursor.execute("""
-                    UPDATE users
-                    SET login_token = %s, token_expire = %s, last_login_at = NOW(), last_login_ip = %s
-                    WHERE id = %s
-                """, (token, expire_time, ip, user['id']))
-                conn.commit()
-
-                # 查询用户权限码列表
-                user_permissions = get_user_permission_codes(user['id'])
-
-                return jsonify({
-                    "status": "success",
-                    "message": "登录成功",
-                    "data": {
-                        "token": token,
-                        "expire": expire_time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "user": {
-                            "uuid": user['uuid'],
-                            "username": user['username'],
-                            "nickname": user['nickname'],
-                            "avatar": user['avatar'] or '',
-                            "email": user['email'] or '',
-                            "phone": user['phone'] or '',
-                            "bio": user['bio'] or ''
-                        },
-                        "permissions": user_permissions
-                    }
-                })
-        finally:
-            conn.close()
+        ip = request.headers.get('X-Forwarded-For', request.remote_addr)
+        return accounts.login(username, password, ip)
 
     except Exception as e:
         print(f"登录异常: {str(e)}")
@@ -296,16 +150,7 @@ def user_logout():
     """用户登出，清除登录令牌"""
     try:
         user = request.current_user
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    UPDATE users SET login_token = NULL, token_expire = NULL WHERE id = %s
-                """, (user['id'],))
-                conn.commit()
-                return jsonify({"status": "success", "message": "登出成功"})
-        finally:
-            conn.close()
+        return accounts.logout(user)
     except Exception as e:
         print(f"登出异常: {str(e)}")
         return jsonify({"status": "error", "message": f"登出失败: {str(e)}"}), 500
@@ -378,32 +223,7 @@ def update_profile():
                 return jsonify({"status": "error", "message": "个人简介长度不能超过500个字符"}), 400
 
         user = request.current_user
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 检查邮箱是否已被其他用户使用
-                if 'email' in updates and updates['email']:
-                    cursor.execute(
-                        "SELECT id FROM users WHERE email = %s AND id != %s",
-                        (updates['email'], user['id'])
-                    )
-                    if cursor.fetchone():
-                        return jsonify({"status": "error", "message": "该邮箱已被其他账号绑定"}), 409
-
-                # 构建动态 UPDATE SQL
-                fields = list(updates.keys())
-                sql = "UPDATE users SET " + ", ".join([f"{f} = %s" for f in fields]) + " WHERE id = %s"
-                params = [updates[f] for f in fields] + [user['id']]
-                cursor.execute(sql, tuple(params))
-                conn.commit()
-
-                return jsonify({
-                    "status": "success",
-                    "message": "修改成功",
-                    "data": updates
-                })
-        finally:
-            conn.close()
+        return accounts.update_profile(user, updates)
     except Exception as e:
         print(f"修改资料异常: {str(e)}")
         return jsonify({"status": "error", "message": f"修改失败: {str(e)}"}), 500
@@ -429,29 +249,16 @@ def upload_avatar():
             return jsonify({"status": "error", "message": "头像保存失败"}), 400
 
         user = request.current_user
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 获取旧头像用于删除
-                cursor.execute("SELECT avatar FROM users WHERE id = %s", (user['id'],))
-                row = cursor.fetchone()
-                old_avatar = row['avatar'] if row else None
+        old_avatar = accounts.replace_avatar(user, avatar_url)
+        # 删除旧头像文件
+        if old_avatar and old_avatar != avatar_url:
+            _delete_avatar_file(old_avatar)
 
-                # 更新数据库
-                cursor.execute("UPDATE users SET avatar = %s WHERE id = %s", (avatar_url, user['id']))
-                conn.commit()
-
-                # 删除旧头像文件
-                if old_avatar and old_avatar != avatar_url:
-                    _delete_avatar_file(old_avatar)
-
-                return jsonify({
-                    "status": "success",
-                    "message": "头像上传成功",
-                    "data": {"url": avatar_url}
-                })
-        finally:
-            conn.close()
+        return jsonify({
+            "status": "success",
+            "message": "头像上传成功",
+            "data": {"url": avatar_url}
+        })
     except ValueError as e:
         return jsonify({"status": "error", "message": str(e)}), 400
     except Exception as e:
@@ -478,22 +285,7 @@ def change_password():
             return jsonify({"status": "error", "message": "新密码长度至少6个字符"}), 400
 
         user = request.current_user
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 验证原密码
-                cursor.execute("SELECT password FROM users WHERE id = %s", (user['id'],))
-                result = cursor.fetchone()
-                if hash_password(old_password) != result['password']:
-                    return jsonify({"status": "error", "message": "原密码错误"}), 401
-
-                # 更新密码
-                cursor.execute("UPDATE users SET password = %s WHERE id = %s",
-                               (hash_password(new_password), user['id']))
-                conn.commit()
-                return jsonify({"status": "success", "message": "密码修改成功"})
-        finally:
-            conn.close()
+        return accounts.change_password(user, old_password, new_password)
     except Exception as e:
         print(f"修改密码异常: {str(e)}")
         return jsonify({"status": "error", "message": f"修改失败: {str(e)}"}), 500

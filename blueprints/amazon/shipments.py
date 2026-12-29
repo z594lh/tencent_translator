@@ -1,14 +1,15 @@
 """
 Amazon 货件模块（多店铺支持版）
-提供货件、货件商品、仓库查询与同步路由，以及底层数据库操作
+提供货件箱唛和仓库查询入口
 
 注意：所有接口必须传入 shop_id，不传直接返回 400
 """
 from flask import Blueprint, request, jsonify
 from blueprints.user_auth import login_required, permission_required
-from services.shop_service import get_sp_api_client, get_shop_by_id
+from services.shops.clients import get_sp_api_client
+from services.shops.repository import get_shop_by_id
 from services.inbound.shipping import label_boxes as _get_box_ids_by_shipment_id
-from services.mysql_service import get_db_connection
+from services.inbound.queries import get_fba_warehouses_from_db
 
 amazon_shipments_bp = Blueprint('amazon_shipments', __name__, url_prefix='/api')
 
@@ -89,32 +90,3 @@ def _get_fba_warehouses(shop_id):
     if not shop:
         raise ValueError(f"未找到店铺 (shop_id={shop_id})")
     return get_fba_warehouses_from_db(marketplace_id=shop["marketplace_id"])
-
-
-# ==================== 数据库操作 ====================
-
-def get_fba_warehouses_from_db(marketplace_id=None):
-    """
-    查询 FBA 仓库列表
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            if marketplace_id:
-                sql = """
-                    SELECT warehouse_id, marketplace_id, sync_time
-                    FROM fba_warehouses
-                    WHERE marketplace_id = %s
-                    ORDER BY warehouse_id
-                """
-                cursor.execute(sql, (marketplace_id,))
-            else:
-                sql = """
-                    SELECT warehouse_id, marketplace_id, sync_time
-                    FROM fba_warehouses
-                    ORDER BY warehouse_id
-                """
-                cursor.execute(sql)
-            return cursor.fetchall()
-    finally:
-        conn.close()

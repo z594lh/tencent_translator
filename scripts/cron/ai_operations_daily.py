@@ -9,14 +9,14 @@ ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 from dotenv import load_dotenv
 load_dotenv(ROOT/'.env',override=False)
-from services.ai_operations import daily_runner
+from services.ai_operations import daily_runner, daily_queue
 
 
 def run(check_only=False):
     try:
         if check_only:
             result=daily_runner.check_ready()
-        else:result=daily_runner.run_due()
+        else:result=daily_queue.run_due()
         # 只输出任务状态/数量，不把SKU、完整输入或凭证写入普通计划任务日志。
         print('ASIN每日托管：'+json.dumps(result,ensure_ascii=False),flush=True)
         return 1 if result.get('failed',0) else 0

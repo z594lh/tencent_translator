@@ -9,7 +9,7 @@ from services.ai.plans import confirmations
 from services.ai.prompts import language, prompt_settings
 from services.ai.tasks import chat_tasks
 from services.ai.workspace import access, products
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from . import rules
 
 

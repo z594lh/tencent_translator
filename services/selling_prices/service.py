@@ -6,7 +6,7 @@ from decimal import Decimal
 from services.amazon_finance.accounts import active_account
 from services.business_reports.calendar import bounds, supported
 from services.amazon_finance.orders.repository import by_orders
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from . import repository as repo
 from .resolver import resolve, money, instant
 
@@ -338,7 +338,8 @@ def day_data(shop_id, day, *, connection=None):
 
 def sync(shop_id):
     """无平台写入。账户锁防重，网络采集期间不持有业务写事务。"""
-    from services.shop_service import get_sp_api_client, get_shop_by_id
+    from services.shops.clients import get_sp_api_client
+    from services.shops.repository import get_shop_by_id
     from .promotions import collect, collect_products
     conn = get_db_connection(); locked = False; account = None
     lock = 'selling_price_sync:' + str(shop_id)

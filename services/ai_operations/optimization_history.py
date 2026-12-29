@@ -1,9 +1,9 @@
 """每日/人工方案统一查询视图；不复制历史表，不把聊天建议冒充平台已执行。"""
 from services.ai import database
 from datetime import datetime,timezone,timedelta
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from services.ai.plans import plan_store, executions
-from services.ai_operations import managed_store, daily_runner
+from services.ai_operations import managed_store
 from services.ai.conversations.protocol import native_prompt, native_task, object_value, LEGACY_MESSAGE
 
 BJ=timezone(timedelta(hours=8))
@@ -108,7 +108,7 @@ def detail(source,record_id):
     if item['legacy'] or not item.get('plan_id'):return base
     plan=plan_store.get(item['plan_id'],include_events=False)
     if plan.get('legacy'):return {**base,'legacy':True,'message':LEGACY_MESSAGE}
-    from services.ai.conversations.conversation_queries import managed_identity
+    from services.ai.conversations.scope import managed_identity
     from services.ai.conversations.conversation_store import scope, trace
     _,identity=managed_identity(raw['managed_id'])
     if scope(plan['dataset']['content']['identity'])[1]!=scope(identity)[1]:
@@ -124,4 +124,24 @@ def detail(source,record_id):
         session=cur.fetchone()
     if session:
         plan['conversation_events']=trace(plan['id'],plan.get('task_id'))
-    return {**base,'plan':plan,'executions':executions.history(plan['id'])['list'],'context':daily_runner.retained_context(plan)}
+    return {**base,'plan':plan,'executions':executions.history(plan['id'])['list'],'context':retained_context(plan)}
+
+
+def retained_context(plan):
+    """仅展示仍保留的会话执行与运行；原始附件不篡改，已清理旧记录不再列为待观察。"""
+    context=plan['dataset']['content'].get('management_context',{})
+    rows=context.get('observations',[])+context.get('pending_executions',[])
+    ids=[row['execution_id'] for row in rows]
+    previous=context.get('recent_runs',[])
+    with database.transaction() as cur:
+        if ids:
+            cur.execute('SELECT id FROM ai_executions WHERE id IN ('+','.join(['%s']*len(ids))+')',ids)
+            kept={str(row['id']) for row in cur.fetchall()}
+        else:kept=set()
+        if previous:
+            cur.execute("SELECT id FROM ai_operation_daily_runs WHERE runtime_mode='conv_real' AND id IN ("+','.join(['%s']*len(previous))+')',[row['run_id'] for row in previous])
+            runs={str(row['id']) for row in cur.fetchall()}
+        else:runs=set()
+    return {**context,'observations':[row for row in context.get('observations',[]) if str(row['execution_id']) in kept],
+            'pending_executions':[row for row in context.get('pending_executions',[]) if str(row['execution_id']) in kept],
+            'recent_runs':[row for row in previous if str(row['run_id']) in runs]}

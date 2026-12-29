@@ -11,7 +11,7 @@
 定时: 建议北京时间每天 16:10 执行
       crontab: 10 16 * * * cd /path && python scripts/cron/ads_create.py >> log/ads_create.log 2>&1
 """
-import os, sys, importlib.util, argparse
+import os, sys, argparse
 from datetime import datetime, timedelta
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -19,20 +19,14 @@ sys.path.insert(0, PROJECT_ROOT)
 from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 from services.business_reports.calendar import closed_day
-from scripts.cron import _now_str
+from core.time import local_timestamp as _now_str
 
 
-def _load_advertising():
-    path = os.path.join(PROJECT_ROOT, "blueprints", "amazon", "advertising.py")
-    spec = importlib.util.spec_from_file_location("advertising", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+from services.advertising.reports import service as reports
 
 
 def run(shop_id=None, date_str=None, force_refresh=False):
-    mod = _load_advertising()
-    from services.shop_service import get_all_active_shops
+    from services.shops.repository import get_all_active_shops
 
     shops = [{'id': shop_id}] if shop_id else get_all_active_shops()
     if not shops:
@@ -44,25 +38,10 @@ def run(shop_id=None, date_str=None, force_refresh=False):
         name = shop.get('shop_name', f'Shop#{sid}')
         print(f"[{_now_str()}] [AdsCreate] shop={name} date={date_str} force={force_refresh}")
 
-        # 1. 保底：处理过期报告（download 已即时重建，这里只是兜底）
-        expired = mod._cache_get_expired(sid)
-        for e in expired:
-            rt = e['report_type']
-            rd = str(e['report_date'])
-            print(f"  [{rt}] {rd} EXPIRED (safety net), recreating...")
-            cfg = mod._SYNC_REPORT_TYPES.get(rt)
-            if cfg:
-                mod._cache_delete(sid, rt, rd)
-                body = mod._build_report_body(cfg, rt, rd, rd)
-                try:
-                    new_id = mod._make_client(sid)._create_async_report(body)
-                    mod._report_cache_set(sid, rt, rd, new_id, "PENDING")
-                    print(f"    -> recreated {new_id[:20]}...")
-                except Exception as ex:
-                    print(f"    -> FAIL: {ex}")
+        reports.retry_expired(sid, reuse_client=False)
 
         # 2. 创建目标日期的报告
-        result = mod.create_ads_reports(sid, date_str, force_refresh=force_refresh)
+        result = reports.create_ads_reports(sid, date_str, force_refresh=force_refresh)
         print(f"  created={len(result['created'])} skipped={len(result['skipped'])} errors={len(result['errors'])}")
 
 

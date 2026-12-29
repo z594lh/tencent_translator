@@ -10,7 +10,7 @@ load_dotenv(PROJECT_ROOT / '.env', override=True)
 
 
 def main():
-    from services.storage_analysis_scheduler import run_all
+    from services.storage_fees.scheduler import run_all
     results = run_all()
     for row in results:
         print(f"[StorageAnalysis] shop={row['shop_id']} {row['kind']} {row['period']} "

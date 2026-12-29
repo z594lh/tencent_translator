@@ -4,7 +4,7 @@ import csv
 import io
 import time
 
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from .accounts import accounts,locked_account
 from .client import FinanceClient,REPORT_TYPE
 from .daily import InconsistentLedger

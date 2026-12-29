@@ -5,8 +5,8 @@ from services.ai.prompts.language import text as model_text
 import json
 import re
 from datetime import timedelta
-from services import operator_accounts
-from services.listing_performance.common import DomainError,positive_id
+from services.permissions import operators as operator_accounts
+from core.validation import DomainError, positive_id
 from services.ai.plans import plan_store
 from services.ai.conversations import conversation_store
 from services.ai.tasks import chat_tasks, schedule
@@ -136,13 +136,6 @@ def view(plan_id,actor=None,daily=False):
     if daily:
         result.update(worker_online=chat_tasks.health()['online'],source_task_id=str(task['id']))
     return result
-
-
-def records(plan_id,daily=False):
-    """按原人工建议范围读取完整执行回执/基线，仅点击详情加载，不轮询整份资料。"""
-    from services.ai.plans import executions
-    plan,task,session,managed=source(plan_id,daily)
-    return {'plan':{'id':plan['id'],'asin':plan['asin']},'list':executions.history(plan['id'])['list']}
 
 
 def public(row,reused=False):

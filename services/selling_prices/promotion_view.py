@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timezone
 
 from pymysql import MySQLError
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from . import repository as repo
 from .resolver import instant, matches_product
 

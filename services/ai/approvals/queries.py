@@ -10,7 +10,7 @@ from services.ai.core.codec import digest
 from services.ai.plans import platform_operations
 from services.ai.tasks import schedule
 from services.ai.workspace import access, products
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from . import rules
 
 STATES = ('pending','running','executed','rejected','invalid','exception','all')

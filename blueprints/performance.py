@@ -14,8 +14,8 @@ from services.listing_performance import performance_service as service
 from services.listing_performance import breakdown_service as breakdown
 from services.listing_performance import analysis_service as analysis
 from services.listing_performance import analysis_export
-from services.permissions_service import get_user_permission_codes
-from services.listing_performance.common import positive_id, DomainError
+from services.permissions.catalog import get_user_permission_codes
+from core.validation import positive_id, DomainError
 
 performance_bp = Blueprint('performance',__name__,url_prefix='/api/performance')
 
@@ -106,32 +106,18 @@ def config():
     from services.listing_performance.common import market_config, configured_marketplaces
     from services.listing_performance.assignment_policy import default_date, DESCRIPTION
     configured = configured_marketplaces()
-    from services.mysql_service import get_db_connection
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            for schema_table in ('listing_responsibility_scopes','listing_responsibility_history',
-                          'listing_responsibility_audit'):
-                cursor.execute('SELECT id FROM '+schema_table+' LIMIT 0')
-            cursor.execute('SELECT id,shop_name,marketplace_id,region FROM amazon_shops WHERE status=1 ORDER BY id')
-            shops = cursor.fetchall()
-            for shop in shops:
-                cursor.execute('SELECT MIN(report_date) AS first, MAX(report_date) AS last FROM sku_profit WHERE shop_id=%s', (shop['id'],))
-                coverage = cursor.fetchone()
-                shop['sku_report_date_from'] = coverage['first']
-                shop['sku_report_date_to'] = coverage['last']
-        codes = permissions()
-        return {'direct_sku_report':True,
-                'assignment_policy': {'default_date': default_date().isoformat(), 'description': DESCRIPTION},
-                'analysis_access': {'user_id': request.current_user['id'],
-                    'self': 'performance:analysis_self' in codes and bool(codes.intersection({'performance:view_self','performance:view_all'})),
-                    'ads': 'performance:analysis_ads' in codes,
-                    'ai': 'ai_chat:use' in codes,
-                    'all': {'performance:view_all','performance:analysis_all'}.issubset(codes)},
-                'shops':shops,'markets':{key:{k:v for k,v in market_config(key).items() if k in
-            ('timezone','currency','report_currency')} for key in configured}}
-    finally:
-        conn.close()
+    from services.performance.coverage import active_shops
+    shops = active_shops()
+    codes = permissions()
+    return {'direct_sku_report':True,
+            'assignment_policy': {'default_date': default_date().isoformat(), 'description': DESCRIPTION},
+            'analysis_access': {'user_id': request.current_user['id'],
+                'self': 'performance:analysis_self' in codes and bool(codes.intersection({'performance:view_self','performance:view_all'})),
+                'ads': 'performance:analysis_ads' in codes,
+                'ai': 'ai_chat:use' in codes,
+                'all': {'performance:view_all','performance:analysis_all'}.issubset(codes)},
+            'shops':shops,'markets':{key:{k:v for k,v in market_config(key).items() if k in
+        ('timezone','currency','report_currency')} for key in configured}}
 
 
 @performance_bp.get('/owners')

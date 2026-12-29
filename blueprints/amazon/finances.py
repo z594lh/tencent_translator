@@ -6,9 +6,9 @@ from blueprints.user_auth import login_required, permission_required
 from services.amazon_finance.accounts import FinanceBusy
 from services.amazon_finance.manual import sync_orders
 from services.amazon_finance.orders.repository import list_transactions
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from services.cron_tasks.execution import resource_guard
-from services.fba_storage_fee_service import sync_storage_fees, sync_all_storage_fees
+from services.storage_fees.sync import sync_storage_fees, sync_all_storage_fees
 
 amazon_finances_bp = Blueprint('amazon_finances', __name__, url_prefix='/api')
 

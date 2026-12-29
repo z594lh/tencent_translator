@@ -3,9 +3,9 @@ RBAC 权限管理模块 - 角色、权限、用户角色分配
 角色分级授权，权限定义和菜单写入仅限管理员
 """
 from flask import Blueprint, request, jsonify
-from services.mysql_service import get_db_connection
-from services.permissions_service import (
+from services.permissions.catalog import (
     get_all_permissions,
+    check_admin_role, enabled_menus,
     get_role_permissions,
     get_user_permissions,
     get_user_permission_codes,
@@ -19,36 +19,20 @@ from services.permissions_service import (
     delete_menu,
 )
 from blueprints.user_auth import login_required
-from services import operator_accounts
+from services.permissions import operators as operator_accounts
 from services.permissions import assignments, roles
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 permissions_bp = Blueprint('permissions', __name__, url_prefix='/api')
 
 # ========== 权限校验装饰器 ==========
-
-def _check_admin_role(user_id):
-    """兜底：检查用户是否绑定了 admin 角色"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT 1 FROM user_roles ur
-                INNER JOIN roles r ON ur.role_id = r.id
-                WHERE ur.user_id = %s AND r.code = 'admin' AND r.status = 1
-                LIMIT 1
-            """, (user_id,))
-            return cursor.fetchone() is not None
-    finally:
-        conn.close()
-
 
 def require_permission(code):
     """权限校验装饰器工厂：检查指定权限码，admin 角色兜底
     用法: @require_permission('system:user_manage')
     """
     from functools import wraps
-    from services.permissions_service import has_permission
+    from services.permissions.catalog import has_permission
 
     def decorator(f):
         @wraps(f)
@@ -56,7 +40,7 @@ def require_permission(code):
             user = request.current_user
             if code and has_permission(user['id'], code):
                 return f(*args, **kwargs)
-            if _check_admin_role(user['id']):
+            if check_admin_role(user['id']):
                 return f(*args, **kwargs)
             return jsonify({"status": "error", "message": "无权限访问"}), 403
         return decorated_function
@@ -379,24 +363,8 @@ def get_menus():
         user = request.current_user
         user_codes = get_user_permission_codes(user['id'])
 
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT m.id, m.parent_id, m.label, m.path, m.icon,
-                           m.permission_id, p.code AS permission_code, m.sort_order
-                    FROM menus m
-                    LEFT JOIN permissions p ON m.permission_id = p.id
-                    WHERE m.status = 1
-                    ORDER BY m.sort_order, m.id
-                """)
-                all_menus = cursor.fetchall()
-
-                result = assignments.visible_menus(all_menus, set(user_codes), lambda: _check_admin_role(user['id']))
-
-                return jsonify({"status": "success", "data": result})
-        finally:
-            conn.close()
+        result = assignments.visible_menus(enabled_menus(), set(user_codes), lambda: check_admin_role(user['id']))
+        return jsonify({"status": "success", "data": result})
     except Exception as e:
         print(f"[Permissions] 获取菜单异常: {e}")
         return jsonify({"status": "error", "message": str(e)}), 500

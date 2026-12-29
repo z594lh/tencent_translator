@@ -1,7 +1,7 @@
 """运单、发票、箱唛及头程的公共货件匹配规则。"""
 from contextlib import closing
 
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 
 # 运单只有确认号，遇到跨店同号不得猜测归属。调用方别名固定为 s、p。
 VALID = """p.status NOT IN ('CANCELLED','DELETED','ABANDONED','VOIDED')

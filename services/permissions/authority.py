@@ -1,5 +1,5 @@
 """委派边界按操作者的实时有效权限计算，不能信任浏览器回传的角色或等级。"""
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def effective(cur, user_id):

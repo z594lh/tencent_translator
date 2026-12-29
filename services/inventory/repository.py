@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 
 from services.amazon_finance.accounts import active_account
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 
 
 class Busy(RuntimeError):

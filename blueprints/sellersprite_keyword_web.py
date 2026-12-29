@@ -5,9 +5,9 @@
 from flask import Blueprint, jsonify, request
 from blueprints.user_auth import login_required
 from blueprints.permissions import require_permission
-from services import sellersprite_portal as service
-from services import sellersprite_keyword_reverse as sellersprite_reverse
-from services import sellersprite_keyword_recovery as recovery
+from services.sellersprite import portal as service
+from services.sellersprite import keyword_reverse as sellersprite_reverse
+from services.sellersprite import keyword_recovery as recovery
 
 sellersprite_web_bp=Blueprint('sellersprite_web',__name__,url_prefix='/api')
 

@@ -1,9 +1,9 @@
 """经营事实包只读查询，使用现有表，不改源报表或隐式触发采集。"""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from services.mysql_service import get_db_connection
-from services.listing_performance.common import DomainError
-from services import ads_report_provenance
+from core.database import get_db_connection
+from core.validation import DomainError
+from services.advertising.reports import provenance as ads_report_provenance
 from services.ai.commerce import pricing
 
 US = 'ATVPDKIKX0DER'

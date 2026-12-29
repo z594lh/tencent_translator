@@ -3,7 +3,7 @@ from datetime import datetime,timedelta,timezone
 from services.ai import database
 from services.ai.billing import reports
 from services.ai.tasks.chat_tasks import health
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def usage(days):

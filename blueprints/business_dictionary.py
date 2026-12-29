@@ -4,7 +4,7 @@ from functools import wraps
 import pymysql
 from flask import Blueprint,jsonify,request
 from blueprints.user_auth import login_required, permission_required
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services import business_dictionary as service
 
 business_dictionary_bp=Blueprint('business_dictionary',__name__,url_prefix='/api')

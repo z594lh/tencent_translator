@@ -4,11 +4,13 @@ from services.ai.actions import advertising, registry
 from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 import requests
-from services import listing_pricing_service as pricing, listing_text_service as text
-from services import listing_history_service, operation_identity
-from services.listing_content_policy import ContentError
-from services.shop_service import get_shop_by_id, get_ads_api_client
-from services.listing_performance.common import DomainError
+from services.listings import pricing, text
+from services.listings import history as listing_history_service
+from services.permissions import identity as operation_identity
+from integrations.amazon.listing_policy import ContentError
+from services.shops.repository import get_shop_by_id
+from services.shops.clients import get_ads_api_client
+from core.validation import DomainError
 from services.ai.core.codec import digest, dumps
 
 MODE = 'real'

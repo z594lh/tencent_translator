@@ -1,11 +1,11 @@
 """关键词反查机器接口：接收虚拟机领取、进度、报告上传与失败恢复请求。
 
-业务委托services/sellersprite_keywords.py；共用鉴权在sellersprite_common.py。
+业务委托services/sellersprite/keywords.py；共用鉴权在sellersprite_common.py。
 为兼容现有VM保留/api/sellersprite地址及Blueprint标识，不处理竞品路由。"""
 
 from flask import Blueprint, jsonify, request
-from services import sellersprite_keywords as service
-from services import sellersprite_keyword_recovery as recovery
+from services.sellersprite import keywords as service
+from services.sellersprite import keyword_recovery as recovery
 
 sellersprite_bp = Blueprint('sellersprite', __name__, url_prefix='/api/sellersprite')
 

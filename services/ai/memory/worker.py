@@ -4,7 +4,7 @@ from services.ai.conversations import conversation_queries
 from services.ai.prompts import language, prompt_settings
 from services.ai.workspace import binding
 from services.ai.conversations import personal_access
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.providers import registry
 from services.ai.providers.contracts import Failure, output_limited
 from services.ai.core.budget import size

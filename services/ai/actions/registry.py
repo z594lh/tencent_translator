@@ -1,6 +1,6 @@
 """唯一行动目录。模型只能选择已读对象，管理页面不能新增函数或放宽参数结构。"""
 from dataclasses import dataclass
-from services.listing_text_service import FIELDS
+from services.listings.text import FIELDS
 from services.ai.prompts.language import text
 
 

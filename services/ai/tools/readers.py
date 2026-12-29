@@ -3,8 +3,8 @@ from services.ai.prompts.language import text as model_text
 
 from decimal import Decimal,InvalidOperation
 from copy import deepcopy
-from services.listing_performance.common import DomainError
-from services import profit_calculator
+from core.validation import DomainError
+from services.costing import profit as profit_calculator
 from services.selling_prices import resolve as resolve_selling_price
 from services.ai.plans import plan_store
 from services.ai.tools import data, extended

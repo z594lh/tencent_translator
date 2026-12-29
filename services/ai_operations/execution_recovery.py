@@ -1,9 +1,9 @@
 """原方案广告补执行：只接受明确未发送项，不调用AI，不重放Listing或未知请求。"""
 from services.ai import database
 from datetime import datetime, timedelta, timezone
-from services import operation_identity
-from services.listing_performance.common import DomainError, positive_id
-from services.ai_operations import daily_runner, managed_store
+from services.permissions import identity as operation_identity
+from core.validation import DomainError, positive_id
+from services.ai_operations import daily_runner, managed_store, optimization_history
 from services.ai.plans import plan_store, execution_store, executions
 from services.ai.conversations import conversation_store
 from services.ai.plans import platform_operations as platform
@@ -126,7 +126,7 @@ def retry_ads(run_id, body, actor, authorize):
         finally:
             # 即使中途权限变化或进程内异常，已提交的事实也必须进入每日摘要及后续记忆。
             refresh_feedback(run, plan)
-    return daily_runner.detail(run['id'])
+    return optimization_history.detail('daily',run['id'])
 
 
 def refresh_feedback(run, plan):

@@ -1,9 +1,9 @@
 """每日托管、托管指导和运行记录。"""
 from flask import Blueprint, request
 from blueprints.ai_http import protected
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.commerce import repository
-from services.ai_operations import managed_store, daily_runner, execution_recovery, optimization_history, daily_queue
+from services.ai_operations import managed_store, managed_queries, daily_runner, execution_recovery, optimization_history, daily_queue
 from services.ai.workspace import access
 
 
@@ -36,7 +36,7 @@ def request_body():
 @endpoint
 def managed_list():
     """分页返回托管列表与当前保留的会话运行摘要。"""
-    return managed_store.listing(request.args)
+    return managed_queries.listing(request.args)
 
 
 @ai_operations_bp.post('/managed')
@@ -98,7 +98,7 @@ def run_managed(managed_id):
 @endpoint
 def managed_run_detail(run_id):
     """只读返回优化详情弹框所需的保存会话与执行资料。"""
-    return daily_runner.detail(run_id)
+    return optimization_history.detail('daily',run_id)
 
 
 @ai_operations_bp.post('/runs/<run_id>/retry-ads')

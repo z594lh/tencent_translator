@@ -8,9 +8,9 @@ import sys
 import threading
 import time
 
-from blueprints.amazon.invoice_export import _start_invoice_workers
-from blueprints.fba_tools import _start_label_workers
-from services.mysql_service import get_db_connection
+from services.invoices.worker import _start_invoice_workers
+from services.labels.worker import _start_label_workers
+from core.database import get_db_connection
 
 
 WORKER_LOCK_NAME = "tencent_translator_background_workers"

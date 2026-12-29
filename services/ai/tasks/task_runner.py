@@ -1,6 +1,6 @@
 """共享队列只分发已登记任务，按租约隔离异常。"""
 from services.ai import database
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.tasks import chat_tasks
 from services.ai.tasks.schedule import LockBusy
 from services.ai.conversations.protocol import native_task, LEGACY_MESSAGE

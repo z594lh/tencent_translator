@@ -2,7 +2,7 @@
 from services.ai import database
 import json
 from datetime import datetime, timedelta, timezone
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 from services.ai.conversations import conversation_queries, conversation_store, protocol
 from services.ai.core.codec import digest, dumps
 from services.ai.tools import registry
@@ -140,7 +140,7 @@ def preview(name,body):
         pack,data,session=frozen(body,key)
     else:
         from services.ai.tasks import schedule
-        from services.listing_performance.common import parse_date
+        from core.time import parse_date
         end=parse_date(body['report_date'])
         if end>=datetime.now(timezone.utc).date():raise DomainError('请选择已结束的报表日期',422)
         current=ProductSnapshot(managed,dict(report_end=str(end),run_date=datetime.now(schedule.BJ).date(),

@@ -6,7 +6,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from services.storage_fees.workspace import freeze_history
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.core.codec import digest
 from services.ai.tools import data as tool_data
 

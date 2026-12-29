@@ -6,8 +6,8 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import pymysql
-from services import sellersprite_portal as portal
-from services.listing_performance.common import DomainError
+from services.sellersprite import portal
+from core.validation import DomainError
 from services.ai.core.codec import digest
 from services.ai.tools import data as tool_data
 

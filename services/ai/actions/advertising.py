@@ -1,8 +1,9 @@
 """广告行动适配器。实时检查父子关系、商品范围和重复项，写后只读核对。"""
 from uuid import uuid4
-from services import ads_creation_service as creation, ads_creation_validation as validation
-from services import ads_negative_service as negatives, operation_identity
-from services.listing_performance.common import DomainError
+from services.advertising.creation import service as creation, validation
+from services.advertising import negatives
+from services.permissions import identity as operation_identity
+from core.validation import DomainError
 from .registry import ACTIONS
 from .candidates import resolve
 

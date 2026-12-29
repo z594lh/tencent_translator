@@ -6,7 +6,8 @@ from datetime import timedelta
 from urllib.parse import urlsplit
 
 import requests
-from services.shop_service import get_shop_by_id, get_sp_api_client
+from services.shops.repository import get_shop_by_id
+from services.shops.clients import get_sp_api_client
 
 REPORT_TYPE = 'GET_V2_SETTLEMENT_REPORT_DATA_FLAT_FILE_V2'
 

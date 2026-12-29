@@ -4,7 +4,7 @@ from services.business_reports.calendar import US_ZONE
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 from services.ai.core.codec import digest
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 BJ=timezone(timedelta(hours=8))
 SOURCE_ZONE=US_ZONE

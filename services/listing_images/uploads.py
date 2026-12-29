@@ -9,9 +9,10 @@ from datetime import datetime, timedelta, timezone
 
 import oss2
 
-from services import oss_uploader as storage
-from services import listing_image_service as editor
-from services import listing_pricing_service as pricing
+from integrations import oss as storage
+from services.listing_images.processing import listing_image_prefix, prepare_listing_image
+from services.listings import image as editor
+from services.listings import pricing
 
 MAX_SIZE = 10 * 1024 * 1024
 TICKET_SECONDS = 600
@@ -23,7 +24,7 @@ def _bucket():
 
 def _paths(ctx, digest, mime):
     # 同一SKU内跨位置复用；不同店铺/站点/SKU保持隔离。
-    root = storage.listing_image_prefix(ctx['shop_id'], ctx['marketplace_id'], ctx['sku'], 'MAIN')[:-5]
+    root = listing_image_prefix(ctx['shop_id'], ctx['marketplace_id'], ctx['sku'], 'MAIN')[:-5]
     directory = root + 'assets/v1/' + digest + '/'
     extension = '.jpg' if mime == 'image/jpeg' else '.png'
     return directory + 'original' + extension, directory + 'preview.jpg', directory + 'verified.json'
@@ -150,7 +151,7 @@ def complete(shop_id, sku, ticket):
         if head.content_length != manifest['size']:
             raise pricing.PricingError('实际图片大小与上传声明不一致，未确认图片', 409)
         raw = _read(bucket, key, manifest['size'])
-        prepared = storage.prepare_listing_image(raw)
+        prepared = prepare_listing_image(raw)
         if prepared['sha256'] != manifest['sha256'] or prepared['mime'] != manifest['mime']:
             raise pricing.PricingError('实际图片内容与指纹或格式不一致，未确认图片，请联系管理员核对', 409)
         _put_once(bucket, preview, prepared['preview'], 'image/jpeg')

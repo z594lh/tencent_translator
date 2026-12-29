@@ -1,7 +1,7 @@
 """模型无关的工具目录。后端只允许已经登记并在本任务开启的能力。"""
 from copy import deepcopy
 from ..core.codec import digest
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def freeze(rows, allow_plan):

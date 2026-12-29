@@ -1,13 +1,10 @@
 openpyxl>=3.0.0
 xlrd>=2.0.0
 beautifulsoup4>=4.10.0
-tencentcloud-sdk-python>=3.0.0
 Flask>=2.0.0
 python-dotenv
 google-genai
 flask-cors
-ffmpeg-python>=0.2.0
-av>=10.0.0
 numpy>=1.21.0
 werkzeug>=2.0.0
 pymysql
@@ -20,7 +17,6 @@ pdf417gen
 pillow
 PyMuPDF>=1.23.0
 requests
-requests-aws4auth
 apscheduler
 oss2>=2.18.1
 croniter

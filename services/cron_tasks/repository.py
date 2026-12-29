@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 import uuid
 
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 from services.cron_tasks.locking import host_identity
 
 ACTIVE = ('pending', 'running', 'unknown')

@@ -7,7 +7,7 @@ from services.ai.providers import registry as models
 from services.ai.tasks import chat_tasks
 from services.ai.core.codec import digest, dumps
 from services.ai.workspace import access
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 
 
 def listing(actor,params):

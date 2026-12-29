@@ -3,7 +3,7 @@ from services.ai import database
 import time
 from services.ai.conversations import personal_access
 from services.ai.tasks import chat_tasks
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 
 def snapshot(actor,tid,rev):

@@ -3,7 +3,7 @@ from services.ai.prompts.language import text as model_text
 
 from copy import deepcopy
 import time
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.tools import data, readers
 from services.ai.tools.specs import READ_TOOLS
 

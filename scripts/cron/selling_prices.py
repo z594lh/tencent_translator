@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 from services.selling_prices import sync
-from services.shop_service import get_all_active_shops
+from services.shops.repository import get_all_active_shops
 
 
 def run(shop_id=None):

@@ -2,8 +2,8 @@
 from contextlib import contextmanager
 
 from .authority import Authority, effective
-from services.mysql_service import get_db_connection
-from services.listing_performance.common import DomainError
+from core.database import get_db_connection
+from core.validation import DomainError
 
 
 @contextmanager

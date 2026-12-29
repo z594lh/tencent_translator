@@ -3,7 +3,7 @@ from services.ai import database
 from services.ai.core.codec import digest
 from services.ai.conversations import conversation_store
 from services.ai.workspace import access, products
-from services.listing_performance.common import DomainError, positive_id
+from core.validation import DomainError, positive_id
 
 
 def scope_filter(actor, codes):
@@ -90,3 +90,17 @@ def task_target(task,session):
         raise DomainError('方案商品不一致',409)
     return {**(rows[0] if rows else {'id':None,'shop_status':1}),'targets':rows,
             'current_conversation_id':session['id'],'question_payload':payload}
+
+
+def record_reference(values):
+    with database.transaction() as cur:
+        if 'task_id' in values:
+            cur.execute("SELECT conversation_id,task_type FROM ai_tasks WHERE id=%s AND task_type IN ('chat','execute')",
+                        (positive_id(values['task_id'],'任务'),))
+        else:
+            cur.execute("""SELECT t.conversation_id,t.task_type FROM ai_plans p
+                JOIN ai_tasks t ON t.id=p.task_id WHERE p.id=%s AND t.task_type='chat'""",
+                        (positive_id(values['plan_id'],'方案'),))
+        ref=cur.fetchone()
+    if not ref:raise DomainError('任务不可用',404)
+    return ref

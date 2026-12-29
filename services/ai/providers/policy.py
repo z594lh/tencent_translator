@@ -6,7 +6,7 @@ import pymysql
 from .catalog import PROVIDERS, profiles, slots, ready, supports_scene
 from services.ai import database
 from services.ai.core.codec import dumps
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 
 PRICE_KEYS = BASE
 

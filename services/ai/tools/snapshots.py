@@ -1,6 +1,7 @@
 """讨论、方案与托管任务按商品与资料域冻结。一个实例只存在于一次运行中，不跨会话缓存。"""
+from services.ai.prompts.freeze import freeze_build
 from datetime import datetime, timezone
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.commerce import facts, dataset
 from services.ai.conversations import conversation_store
 from services.ai.prompts import language
@@ -31,7 +32,7 @@ NEEDS = {
 }
 
 
-@language.freeze_build
+@freeze_build
 def load_domains(row, clock, domains):
     pack = facts.load({'shop_id':row['shop_id'], 'asin':row['asin'], 'report_date':clock['report_end']},
                       sections=domains & facts.repo.SECTIONS)
@@ -45,7 +46,7 @@ def load_domains(row, clock, domains):
     return pack,data
 
 
-@language.freeze_build
+@freeze_build
 def attach_history(pack, data, row, clock):
     info = {**clock,'managed_id':row['id'],'run_id':clock.get('run_id',0)}
     management_context.attach(data,management_context.build(pack,data,info))

@@ -4,8 +4,8 @@ from services.ai.prompts.language import text as model_text
 from services.ai.commerce import catalog
 from services.ai.commerce.metrics import ADS_FIELDS, SKU_FIELDS
 from services.ai.core.codec import digest, dumps
-from services.listing_performance.common import DomainError
-from services import listing_content_policy
+from core.validation import DomainError
+from integrations.amazon import listing_policy as listing_content_policy
 
 # 给完整文案与多项历史基线留空间；按官方模型上下文保守控制，超限明确停止而非静默删历史。
 # 本地冻结归档不等于模型首包；工具按剩余上下文预算分页返回，不能一次全发。

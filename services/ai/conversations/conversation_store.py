@@ -3,7 +3,7 @@ from services.ai import database
 from services.ai.prompts.language import text as model_text
 
 import json
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from services.ai.core.codec import digest, dumps
 
 TABLES = ('ai_conversations', 'ai_messages')
@@ -93,8 +93,8 @@ def append(session_id, plan_id, round_no, event_type, payload, task_id=None, own
         raise DomainError('会话事件类型无效')
     with database.transaction(True) as cur:
         if task_id is not None:
-            from services.ai.tasks import chat_tasks
-            task=chat_tasks.fence(cur,task_id,owner_token,allow_stop=event_type!='model_request')
+            from services.ai.tasks import lease
+            task=lease.fence(cur,task_id,owner_token,allow_stop=event_type!='model_request')
             if str(task['conversation_id'])!=str(session_id):raise DomainError('任务消息会话不一致',409)
             phases={'model_request':('analyzing',model_text('conversation_store.299101759c07')),
                     'model_response':('processing_reply',model_text('conversation_store.ad3533f01378')),
@@ -134,7 +134,7 @@ def checkpoint(cur, session, plan_id, memory):
     current = cur.fetchone()
     if not current or current['revision'] != session['revision'] or current['state']!='active':
         raise DomainError(model_text('conversation_store.c67ff319babc'),409)
-    from services.ai.memory import history as natural_history
+    from services.ai.memory import turns as natural_history
     natural_history.save(cur,session,'plan:'+str(plan_id),memory['question'],memory['answer'],'daily','ERP',session.get('task_id'),plan_id)
     cur.execute('UPDATE ai_conversations SET revision=revision+1,updated_at=UTC_TIMESTAMP(3) WHERE id=%s', (session['id'],))
     if session.get('purpose')=='daily':

@@ -3,8 +3,8 @@ from services.ai.prompts.language import text as model_text
 
 import json
 from decimal import Decimal, InvalidOperation
-from services.ads_display import auto_label, PLACEMENTS
-from services import listing_content_policy
+from services.advertising.display import auto_label, PLACEMENTS
+from integrations.amazon import listing_policy as listing_content_policy
 from services.business_dictionary import DictionaryMapping
 from services.ai.core.codec import digest
 

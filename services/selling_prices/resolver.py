@@ -1,18 +1,9 @@
 """利润售价的纯规则；不查数据库、不改成本、不将活动再次用于实际成交。"""
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal
+from core.money import number, money
 
 VERSION = 'selling-price-v1'
-
-
-def number(value):
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        result = Decimal(str(value))
-        return result if result.is_finite() else None
-    except (InvalidOperation, ValueError, TypeError):
-        return None
 
 
 def instant(value):
@@ -22,11 +13,6 @@ def instant(value):
     if not isinstance(value, datetime) or value.tzinfo is None:
         return None
     return value.astimezone(timezone.utc)
-
-
-def money(value, currency='USD'):
-    digits = 0 if currency in ('JPY','KRW','VND','CLP') else 3 if currency in ('BHD','KWD','OMR','JOD','TND') else 2
-    return value.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_HALF_UP)
 
 
 def outcome(quantity, currency, amount=None, *, status='unavailable', source='none', reasons=(), evidence=None):

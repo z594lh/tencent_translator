@@ -6,9 +6,9 @@
 from flask import Blueprint, request
 from blueprints.user_auth import login_required
 from blueprints.amazon.listing_ownership import domain_response
-from services.permissions_service import get_user_permission_codes
-from services.listing_performance.common import DomainError
-from services import operations_daily_report_service as service
+from services.permissions.catalog import get_user_permission_codes
+from core.validation import DomainError
+from services.performance import daily_reports as service
 
 daily_reports_bp = Blueprint('daily_reports', __name__, url_prefix='/api/daily-reports')
 

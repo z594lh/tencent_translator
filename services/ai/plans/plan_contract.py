@@ -3,8 +3,8 @@ from services.ai.prompts.language import text as model_text
 
 from decimal import Decimal
 import re
-from services import listing_content_policy
-from services.listing_performance.common import DomainError
+from integrations.amazon import listing_policy as listing_content_policy
+from core.validation import DomainError
 from services.ai.commerce.catalog import number
 from services.ai.plans.observation_status import review_due
 

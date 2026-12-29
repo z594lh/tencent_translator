@@ -8,7 +8,7 @@ from services.ai.tasks import chat_tasks
 from services.ai.conversations import conversation_store
 from services.ai.core.codec import dumps, digest
 from services.ai.workspace import products, access
-from services.listing_performance.common import DomainError,positive_id
+from core.validation import DomainError, positive_id
 from . import sessions, images
 
 

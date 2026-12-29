@@ -1,8 +1,8 @@
 """人工确认执行编排：不调用模型，不造每日账本，复用正式前值预检/写入/回读。"""
 from services.ai import database
 import json
-from services.listing_performance.common import DomainError
-from services.operation_identity import ai_operation
+from core.validation import DomainError
+from services.permissions.identity import ai_operation
 from services.ai.plans import confirmations, plans, executions
 from services.ai.conversations import conversation_store
 from services.ai.tasks import chat_tasks, schedule

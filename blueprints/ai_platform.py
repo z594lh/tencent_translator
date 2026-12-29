@@ -6,13 +6,13 @@ from services.ai import tools
 from services.ai.actions import policy as actions
 from services.ai.approvals import queries as approvals, service as reviews
 from services.ai_chat import queue as personal_queue
-from services.ai.plans import confirmations
+from services.ai.plans import confirmations, executions as plan_executions
 from services.ai.tasks import monitor
 from services.ai.providers import policy, registry
 from services.ai.tools import tool_activity
-from services.ai.prompts import prompt_settings
-from services.ai.workspace import access, products
-from services.listing_performance.common import DomainError
+from services.ai.prompts import prompt_settings, management as prompt_management
+from services.ai.workspace import access, products, catalog as workspace_catalog
+from core.validation import DomainError
 
 ai_platform_bp = Blueprint('ai_platform', __name__, url_prefix='/api/ai')
 tool_admin = protected('ai_tools:manage')
@@ -86,7 +86,7 @@ def decide_daily(plan_id):
 @ai_platform_bp.get('/daily-plans/<plan_id>/confirmation/executions')
 @protected('ai_operations:manage')
 def daily_records(plan_id):
-    return confirmations.records(plan_id,daily=True)
+    return plan_executions.records(plan_id,daily=True)
 
 
 def platform_access(read, action=None):
@@ -158,14 +158,15 @@ def configuration_body():
 @prompt_admin
 def prompt_configuration():
     """只读当前精简提示词、实际触发条件及默认值；不自动发布或调用AI。"""
-    return prompt_settings.listing()
+    return prompt_management.listing()
 
 
 @ai_platform_bp.put('/prompts')
 @prompt_admin
 def publish_prompt_configuration():
     """发布新的不可变提示词版本，不影响在途任务或覆盖旧草稿。"""
-    return prompt_settings.publish(configuration_body(),request.current_user['id'])
+    prompt_settings.publish(configuration_body(),request.current_user['id'])
+    return prompt_management.listing()
 
 
 @ai_platform_bp.get('/prompts/versions')
@@ -179,7 +180,7 @@ def prompt_versions():
 @prompt_admin
 def preview_prompts():
     """用编辑文本及示例问答免费预览结构；无真实模型和平台调用。"""
-    return prompt_settings.preview(configuration_body())
+    return prompt_management.preview(configuration_body())
 
 
 @ai_platform_bp.put('/tools/<name>')
@@ -192,7 +193,7 @@ def save_tool(name):
 @ai_platform_bp.get('/products')
 @protected(product_permission)
 def workspace_products():
-    return products.listing(request.args,request.current_user['id'],'ai_tools:manage' if request.args.get('purpose')=='tools' else 'ai_chat:use')
+    return workspace_catalog.listing(request.args,request.current_user['id'],'ai_tools:manage' if request.args.get('purpose')=='tools' else 'ai_chat:use')
 
 
 @ai_platform_bp.get('/products/resolve')

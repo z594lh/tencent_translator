@@ -7,7 +7,7 @@
 import os
 from functools import lru_cache
 import pymysql
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 
 KEYS = frozenset(('LISTING_PERFORMANCE_ENABLED',
                  'PERFORMANCE_MARKETPLACES','OWNERSHIP_PREVIEW_SECRET'))

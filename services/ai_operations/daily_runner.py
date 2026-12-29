@@ -2,11 +2,12 @@
 from services.ai import database
 from services.ai.providers import registry as models
 from datetime import datetime, timedelta, timezone
-from services.listing_performance.common import DomainError, positive_id
-from services.operation_identity import ai_operation
+from core.validation import DomainError, positive_id
+from services.permissions.identity import ai_operation
 from services.ai_operations import managed_store as store
 from services.ai.plans import plan_store, plans, executions, platform_operations as interfaces
-from services.ai.conversations import conversation_store
+from services.ai.conversations import conversation_store, conversation_queries
+from services.ai.tasks import chat_tasks
 from services.ai.core.codec import digest
 from services.ai.plans.observation_status import review_due
 
@@ -20,7 +21,7 @@ RUN_MODE='conv_real'
 def authorize_actor(actor):
     """复核人工授权人状态和独立AI托管权限，不依赖绩效或人工分配权限。"""
     # 人工发起人必须显式获授AI托管权限，AI执行账号不需要登录或角色。
-    from services.permissions_service import get_user_permission_codes
+    from services.permissions.catalog import get_user_permission_codes
     with database.transaction() as cur:
         cur.execute('SELECT status FROM users WHERE id=%s',(actor,));user=cur.fetchone()
     required={'ai_operations:manage'}
@@ -68,9 +69,8 @@ def run_one(managed_id,actor=None,source='manual',now=None,authorize=None,task=N
             raise DomainError('AI执行人配置已变化，本次剩余行动未执行',409)
         execution_identity(latest)
     with lock(managed):
-        from services.ai_operations import daily_queue
         from services.ai.tasks import chat_tasks
-        daily_queue.bind(task)
+        bind(task)
         # 入队时已经复核过权限；实际消费仍须复核，旧授权不能继续收费或提交。
         active()
         today=now.astimezone(BJ).date()
@@ -142,50 +142,6 @@ def run_one(managed_id,actor=None,source='manual',now=None,authorize=None,task=N
         return {**store.get_run(run['id']),'reused':False}
 
 
-def run_due(now=None):
-    """18:30后仅幂等入队；同ASIN忙/消费者离线仍保留任务，不在cron同步收费执行。"""
-    from . import daily_queue
-    now=now or clock();local=now.astimezone(BJ)
-    if (local.hour,local.minute)<(18,30):
-        return {'status':'not_due','message':'尚未到北京时间18:30，未运行','runtime_mode':'real','processed':0,'failed':0}
-    results=[]
-    for managed_id in store.enabled_targets():
-        try:
-            row=daily_queue.enqueue(managed_id,source='scheduled',now=now)
-            results.append({'id':row['run']['id'],'task_id':row['task']['id'] if row['task'] else None,
-                            'status':row['run']['status'],'reused':row['reused']})
-        except DomainError as error:
-            results.append({'managed_id':str(managed_id),'status':'enqueue_failed','message':str(error),'reused':False})
-    return {'status':'enqueued','message':'仅登记每日队列，不代表分析执行已完成','runtime_mode':'real','processed':len(results),
-            'failed':sum(r['status']=='enqueue_failed' for r in results),'runs':results}
-
-
-def retained_context(plan):
-    """仅展示仍保留的会话执行与运行；原始附件不篡改，已清理旧记录不再列为待观察。"""
-    context=plan['dataset']['content'].get('management_context',{})
-    rows=context.get('observations',[])+context.get('pending_executions',[])
-    ids=[row['execution_id'] for row in rows]
-    previous=context.get('recent_runs',[])
-    with database.transaction() as cur:
-        if ids:
-            cur.execute('SELECT id FROM ai_executions WHERE id IN ('+','.join(['%s']*len(ids))+')',ids)
-            kept={str(row['id']) for row in cur.fetchall()}
-        else:kept=set()
-        if previous:
-            cur.execute("SELECT id FROM ai_operation_daily_runs WHERE runtime_mode='conv_real' AND id IN ("+','.join(['%s']*len(previous))+')',[row['run_id'] for row in previous])
-            runs={str(row['id']) for row in cur.fetchall()}
-        else:runs=set()
-    return {**context,'observations':[row for row in context.get('observations',[]) if str(row['execution_id']) in kept],
-            'pending_executions':[row for row in context.get('pending_executions',[]) if str(row['execution_id']) in kept],
-            'recent_runs':[row for row in previous if str(row['run_id']) in runs]}
-
-
-def detail(run_id):
-    """读取弹框的当前会话详情，不重新生成AI方案或执行动作。"""
-    from .optimization_history import detail as history_detail
-    return history_detail('daily',run_id)
-
-
 def check_ready():
     """仅验证部署结构；不代表已安装cron、数据已齐或真实API可用。"""
     with database.transaction() as cur:
@@ -202,7 +158,7 @@ def check_ready():
         chat_tasks.schema(cur)
         cur.execute("SELECT group_key FROM cron_task_slots WHERE group_key='task_ai_operations_daily'")
         if not cur.fetchone():raise DomainError('统一任务锁槽未初始化，请执行最新create_tables.sql',503)
-        from services import operator_accounts
+        from services.permissions import operators as operator_accounts
         operator_accounts.read_ai(cur)
         cur.execute("SELECT id FROM permissions WHERE code='ai_operations:manage'")
         if not cur.fetchone(): raise DomainError('AI托管权限尚未初始化，请执行最新迁移',503)
@@ -210,3 +166,14 @@ def check_ready():
             cur.execute('SELECT audit_context_json FROM '+table+' LIMIT 0')
     return {'status':'ready','runtime_mode':'real','analysis_provider':models.resolve('daily')['provider'],'execution_mode':'real','enabled_asins':len(store.enabled_targets()),
             'schedule':'北京时间18:30；只读结构预检通过，不代表服务器cron已安装或报告已齐'}
+
+
+def bind(task):
+    """持有同ASIN作业锁后才绑定当前共享会话，排队时不冻结旧记忆或旧数据。"""
+    managed,identity=conversation_queries.managed_identity(task['managed_id'])
+    if conversation_store.scope(identity)[1]!=task['scope_key']:raise DomainError('排队期间店铺账户变化，未继续原任务',409)
+    session=conversation_store.open_session(identity)
+    with database.transaction(True) as cur:
+        chat_tasks.fence(cur,task['id'],task['owner_token'])
+        cur.execute('UPDATE ai_tasks SET conversation_id=%s WHERE id=%s',(session['id'],task['id']))
+    return session

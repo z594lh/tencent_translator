@@ -1,14 +1,6 @@
 """同会话只保留一份压缩待办，摘要调用的不可变凭据仍在摘要表。"""
 from services.ai import database
-from services.listing_performance.common import DomainError, positive_id
-
-
-def notify(cur, sid, task_id):
-    """随问答事务提交。运行中收到新问题只标记再次检查，不覆盖补试授权。"""
-    cur.execute("""INSERT INTO ai_memory_jobs(conversation_id,source_task_id,available_at,updated_at)
-        VALUES(%s,%s,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3)) ON DUPLICATE KEY UPDATE
-        source_task_id=VALUES(source_task_id),pending=(state='running'),
-        state=IF(state='running','running','queued'),updated_at=UTC_TIMESTAMP(3)""",(sid,task_id))
+from core.validation import DomainError, positive_id
 
 
 def retry(actor, sid, body):

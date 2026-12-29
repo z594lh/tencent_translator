@@ -1,5 +1,5 @@
 """角色定义只允许管理员维护。成员授权和权限绑定由 assignments 管理。"""
-from services.listing_performance.common import DomainError
+from core.validation import DomainError
 from .assignments import transaction
 from .authority import Authority
 

@@ -1,5 +1,6 @@
 """发货管理只读查询。所有入口先限定店铺。"""
 from collections import defaultdict
+from core.database import get_db_connection
 
 
 def page(cur, source, fields, where, args, order, filters):
@@ -118,3 +119,39 @@ def boxes(cur, shop, filters):
         for row in rows:
             row['items'] = items[row['id']]
     return result
+
+
+def shipment_plan(cur, shop, shipment_id):
+    cur.execute('SELECT inbound_plan_id FROM amazon_inbound_shipments WHERE shop_id=%s AND shipment_id=%s',
+                (shop, shipment_id))
+    row = cur.fetchone()
+    if not row:
+        raise ValueError('该店铺未找到指定货件')
+    return row['inbound_plan_id']
+
+
+def get_fba_warehouses_from_db(marketplace_id=None):
+    """
+    查询 FBA 仓库列表
+    """
+    conn = get_db_connection()
+    try:
+        with conn.cursor() as cursor:
+            if marketplace_id:
+                sql = """
+                    SELECT warehouse_id, marketplace_id, sync_time
+                    FROM fba_warehouses
+                    WHERE marketplace_id = %s
+                    ORDER BY warehouse_id
+                """
+                cursor.execute(sql, (marketplace_id,))
+            else:
+                sql = """
+                    SELECT warehouse_id, marketplace_id, sync_time
+                    FROM fba_warehouses
+                    ORDER BY warehouse_id
+                """
+                cursor.execute(sql)
+            return cursor.fetchall()
+    finally:
+        conn.close()

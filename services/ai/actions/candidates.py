@@ -5,8 +5,8 @@ from decimal import Decimal
 from services.ai import database
 from services.ai.core.codec import digest
 from services.ai.prompts.language import text
-from services.listing_performance.common import DomainError
-from services.ads_creation_validation import STRATEGIES
+from core.validation import DomainError
+from services.advertising.creation.validation import STRATEGIES
 from .registry import ACTIONS
 from . import policy
 
@@ -120,7 +120,7 @@ def negatives(content, candidates):
 
 
 def read(ctx, query):
-    from services.ai.tools import data
+    from services.ai.core import payload as data
     source=ctx.data
     if getattr(ctx,'archive_only',False) and 'ad_candidates' not in source:
         raise DomainError('原任务没有读取广告行动，无法按当前数据补造历史',422)

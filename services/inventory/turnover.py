@@ -1,6 +1,6 @@
 """库存周转日报保留原有输出列，复用库存管理的销量和风险规则。"""
 from decimal import Decimal, ROUND_HALF_UP
-from services.profit_calculator import get_unit_costs, get_exchange_rate
+from services.costing.profit import get_unit_costs, get_exchange_rate
 from . import metrics, repository
 
 FIELDS = ('sku','asin','product_name','current_stock','inbound_qty','total_available','avg_daily_sales',

@@ -11,7 +11,6 @@
 """
 import os
 import sys
-import importlib.util
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, PROJECT_ROOT)
@@ -20,27 +19,20 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 import argparse
 from datetime import datetime
-from scripts.cron import _now_str
+from core.time import local_timestamp as _now_str
 
 
-def _load_sync_module():
-    """直接加载 advertising_manage.py 文件，绕过 __init__.py 连锁导入"""
-    path = os.path.join(PROJECT_ROOT, "blueprints", "amazon", "advertising_manage.py")
-    spec = importlib.util.spec_from_file_location("advertising_manage", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+from services.advertising.sync import scheduled as entities
 
 
 def run(shop_id=None):
-    mod = _load_sync_module()
 
     if shop_id is not None:
-        r = mod.sync_shop_entities(shop_id)
+        r = entities.sync_shop_entities(shop_id)
         print(f"[{_now_str()}] [EntitySync] 完成")
         return [r]
     else:
-        results = mod.sync_all_shops()
+        results = entities.sync_all_shops()
         successes = sum(1 for r in results if not r["error"])
         failures = sum(1 for r in results if r["error"])
         print(f"[{_now_str()}] [EntitySync] 完成: {successes} 成功, {failures} 失败")

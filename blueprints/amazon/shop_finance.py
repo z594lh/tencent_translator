@@ -8,7 +8,7 @@ from blueprints.user_auth import login_required, permission_required
 from services.amazon_finance import queries
 from services.business_reports import reconciliation
 from services.amazon_finance.export import workbook
-from services.mysql_service import get_db_connection
+from core.database import get_db_connection
 
 shop_finance_bp = Blueprint('shop_finance',__name__,url_prefix='/api/shop-finance')
 

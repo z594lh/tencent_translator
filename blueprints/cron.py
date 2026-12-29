@@ -4,11 +4,11 @@ from functools import wraps
 
 from flask import Blueprint, jsonify, request
 from blueprints.user_auth import login_required, permission_required
-from services.permissions_service import get_user_permission_codes
+from services.permissions.catalog import get_user_permission_codes
 from services.cron_tasks import service, repository
-from services import translation_management
-from services.baidu_translator import TranslationError
-from blueprints.permissions import _check_admin_role
+from services.translation import management as translation_management
+from services.translation.baidu import TranslationError
+from services.permissions.catalog import check_admin_role
 
 cron_bp = Blueprint('cron', __name__, url_prefix='/api/cron')
 logger = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def run_detail(run_id):
 @response
 def translation_status():
     data = translation_management.snapshot()
-    data['can_resume'] = (_check_admin_role(request.current_user['id']) and
+    data['can_resume'] = (check_admin_role(request.current_user['id']) and
                           'tasks:execute' in get_user_permission_codes(request.current_user['id']))
     return {'success':True,'data':data}
 
@@ -96,7 +96,7 @@ def translation_status():
 @permission_required('tasks:execute')
 @response
 def resume_translation():
-    if not _check_admin_role(request.current_user['id']):
+    if not check_admin_role(request.current_user['id']):
         return {'success':False,'message':'只有管理员可以恢复翻译账户'},403
     if (request.content_length or 0)>2048:
         return {'success':False,'message':'请求体过大'},413
