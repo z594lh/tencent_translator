@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from dataclasses import replace
 
-from services.amazon_finance.accounts import active_account
+from services.amazon_finance.accounts import accounts, active_account
 from core.database import get_db_connection
 
 
@@ -16,6 +16,19 @@ def account(cur, sid, lock=False):
     a = active_account(cur, sid)
     cur.execute("SELECT binding_key FROM v_inventory_accounts WHERE shop_id=%s AND status=1", (sid,))
     return replace(a, scope=cur.fetchone()['binding_key'])
+
+
+def workspace_accounts(cur):
+    """沿用单店的账户校验，仅允许当前绑定参与跨店合计。"""
+    cur.execute("SELECT shop_id,binding_key FROM v_inventory_accounts WHERE status=1")
+    keys = {r['shop_id']:r['binding_key'] for r in cur.fetchall()}
+    shops, skipped = {}, []
+    for sid, name, a in accounts(cur):
+        if a and keys.get(sid):
+            shops[sid] = replace(a,scope=keys[sid])
+        else:
+            skipped.append(name)
+    return shops, skipped
 
 
 @contextmanager

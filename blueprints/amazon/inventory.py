@@ -26,9 +26,9 @@ def plain(value):
     return value
 
 
-def endpoint(fn=None, *, all_shops=False):
+def endpoint(fn=None, *, all_shops=False, workspace=False):
     if fn is None:
-        return partial(endpoint,all_shops=all_shops)
+        return partial(endpoint,all_shops=all_shops,workspace=workspace)
     @wraps(fn)
     def run():
         try:
@@ -36,7 +36,9 @@ def endpoint(fn=None, *, all_shops=False):
             if not isinstance(args,dict):
                 raise ValueError('请求内容无效')
             shop = args.get('shop_id')
-            if all_shops and shop in (None,''):
+            if workspace and shop=='all' and not args.get('part'):
+                sid = None
+            elif all_shops and shop in (None,''):
                 sid = None
             elif not str(shop).isdigit() or int(shop)<=0:
                 raise ValueError('请指定有效店铺')
@@ -61,15 +63,16 @@ def endpoint(fn=None, *, all_shops=False):
 @amazon_inventory_bp.get('/amazon/inventory')
 @login_required
 @permission_required('amazon_inventory:page')
-@endpoint
+@endpoint(workspace=True)
 def amazon_inventory(sid,args):
     codes = get_user_permission_codes(request.current_user['id'])
     if args.get('part')=='shipments' and 'amazon_inbound_plans:page' not in codes:
         return jsonify(status='error',message='没有货件查看权限'),403
-    with repository.session(sid) as (_,cur,a):
-        if args.get('part'):
+    if args.get('part'):
+        with repository.session(sid) as (_,cur,a):
             return queries.detail(cur,a,args,'reports:page' in codes)
-        result = queries.overview(cur,a,args)
+    with get_db_connection() as conn, conn.cursor() as cur:
+        result = queries.overview(cur,repository.account(cur,sid) if sid else None,args)
         result['viewer'] = request.current_user['id']
         return result
 

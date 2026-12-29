@@ -1,49 +1,33 @@
 """刊登列表、详情与排名。"""
-from services.listings.bsr import attach_bsr_info, get_bsr_trend
-from services.listings.repository import sync_listings_to_db, _get_listings_from_db, _get_listing_detail_from_db
-from services.shops.scope import _require_shop_id, _require_shop_id_from_body
+from services.listings.bsr import get_bsr_trend
+from services.listings.search import search_listings
+from services.listings.repository import _get_listing_detail_from_db
+from services.shops.scope import _require_shop_id
 
 
-def get_listings(query_args):
+def get_listings(query_args, actor_id=None, *, can_price=False):
     """
     从数据库分页查询 Listing 列表
     查询参数（必填）:
-        shop_id       - 店铺ID
+        shop_id       - 店铺ID，工作台显式传 all 时查询所有启用店铺
     查询参数（可选）:
         sku           - 按 SKU 精确筛选
         asin          - 按 ASIN 筛选
         product_type  - 按商品类型筛选
         status        - 按状态筛选（如 DISCOVERABLE）
         parent_sku    - 按父 SKU 筛选
-        keyword       - 按标题/品牌模糊搜索
+        keyword       - 标题、品牌、产品名、SKU、ASIN、FNSKU 或批量编码
+        workspace     - 1 返回负责人、分组、分类计数和链接
+        listing_id    - SKU 下拉选中的刊登，跨店同名时也只定位一条
+        suggest       - 1 按主键倒序返回最多 20 条候选，before_id 用于继续加载
+        group         - family 按同父体分页，默认按 SKU
         page          - 页码，默认 1
         page_size     - 每页数量，默认 20
     """
     try:
-        shop_id = _require_shop_id(query_args)
-        sku = query_args.get('sku', '').strip() or None
-        asin = query_args.get('asin', '').strip() or None
-        product_type = query_args.get('product_type', '').strip() or None
-        status = query_args.get('status', '').strip() or None
-        parent_sku = query_args.get('parent_sku', '').strip() or None
-        keyword = query_args.get('keyword', '').strip() or None
-        has_issues = query_args.get('has_issues', '').strip() or None
-        page = int(query_args.get('page', 1))
-        page_size = int(query_args.get('page_size', 20))
-
-        if page < 1:
-            page = 1
-        if page_size < 1 or page_size > 500:
-            page_size = 20
-
-        result = _get_listings_from_db(
-            shop_id=shop_id,
-            sku=sku, asin=asin, product_type=product_type,
-            status=status, parent_sku=parent_sku, keyword=keyword,
-            has_issues=has_issues,
-            page=page, page_size=page_size
-        )
-
+        combined = query_args.get('workspace') == '1' and query_args.get('shop_id') == 'all'
+        shop_id = None if combined else _require_shop_id(query_args)
+        result = search_listings(shop_id, query_args, actor_id, can_price=can_price)
         return ({
             "status": "success",
             "data": result
@@ -97,7 +81,7 @@ def get_listing_bsr_trend(query_args, sku):
             except ValueError:
                 days = None
 
-        listing = _get_listing_detail_from_db(shop_id=shop_id, sku=sku)
+        listing = _get_listing_detail_from_db(shop_id=shop_id, sku=sku, rank_only=True)
         if not listing:
             return ({"status": "error", "message": "Listing 不存在"}), 404
 
@@ -105,7 +89,9 @@ def get_listing_bsr_trend(query_args, sku):
         if not asin:
             return ({"status": "error", "message": "该 Listing 没有 ASIN"}), 400
 
-        marketplace_id = listing.get('marketplace_id') or 'ATVPDKIKX0DER'
+        marketplace_id = listing.get('marketplace_id')
+        if not marketplace_id:
+            raise ValueError('缺少站点信息，请核对店铺配置')
         trend = get_bsr_trend(asin, marketplace_id=marketplace_id, days=days)
 
         return ({

@@ -4,6 +4,7 @@
 没有平台型号时保留已有型号；首次新建才按原规则生成型号及申报资料。
 """
 import json
+from services.listings.bsr import MARKETPLACE_DOMAINS
 from core.database import get_db_connection
 from services.listings.declaration import generate_declaration_info
 
@@ -66,15 +67,23 @@ def _read_product(sku):
         conn.close()
 
 
-def _save_product(sku, fixed, creation):
+def _save_product(sku, fixed, creation, listing):
     """短事务保存固定字段；并发创建撞唯一SKU时也绝不覆盖已落库的AI或人工资料。"""
     conn=get_db_connection()
     try:
         with conn.cursor() as cursor:
+            # products 目前是全局 SKU，多个有效归属不能相互覆盖。
+            cursor.execute('SELECT id,sku,asin,shop_id,marketplace_id FROM amazon_listings WHERE sku=%s AND is_deleted=0 FOR UPDATE',(sku,))
+            sources=cursor.fetchall()
+            cursor.execute('SELECT *,seller_sku AS sku FROM products WHERE seller_sku=%s FOR UPDATE',(sku,))
+            current=cursor.fetchone()
+            if (len(sources) != 1 or any(sources[0][k] != listing[k] for k in ('id', 'shop_id', 'marketplace_id'))
+                    or any(r['sku'] != sku or (r['asin'] and r['asin'] != fixed['asin'])
+                           for r in [*sources, *([current] if current else [])])):
+                raise ValueError('SKU 归属不唯一或 ASIN 冲突，未覆盖本地产品')
             columns=[*FIXED_FIELDS]+(['model'] if fixed.get('model') else [])
             if creation is None:
-                cursor.execute('SELECT * FROM products WHERE seller_sku=%s FOR UPDATE',(sku,))
-                product=cursor.fetchone()
+                product=current
                 if not product:
                     raise ValueError('本地产品已被删除，请刷新后重新确认同步')
                 cursor.execute('UPDATE products SET '+','.join(key+'=%s' for key in columns)+',updated_at=NOW() WHERE id=%s',
@@ -119,15 +128,16 @@ def sync_from_listing(sku, listing, decl_info=None):
     image_urls=[image['media_location'] for image in listing.get('images') or []
                 if image.get('media_location') and image.get('image_type')!='main']
     asin=(listing.get('asin') or '').strip()
+    domain=MARKETPLACE_DOMAINS.get(listing.get('marketplace_id'))
     fixed={'brand':brand,'declare_value':listing.get('list_price'),'currency':listing.get('list_price_currency','USD'),
            'asin':asin,'fnsku':listing.get('fn_sku') or '','image_url':listing.get('main_image_url') or '',
            'image_urls':json.dumps(image_urls,ensure_ascii=False) if image_urls else None,
            'weight_kg':_parse_weight_kg(attrs),'dimensions_cm':dimensions_cm,
-           'sales_url':f'https://www.amazon.com/dp/{asin}' if asin else ''}
+           'sales_url':f'https://{domain}/dp/{asin}' if asin and domain else ''}
     if listing_model:
         fixed['model']=listing_model
     if _read_product(sku):
-        return _save_product(sku,fixed,None)
+        return _save_product(sku,fixed,None,listing)
 
     # AI只参与首次创建；没有固定平台型号时，沿用原申报名首字母+尺寸生成型号的规则。
     declaration=decl_info or generate_declaration_info(listing.get('product_description') or '',_extract_material_cn(attrs))
@@ -136,7 +146,7 @@ def sync_from_listing(sku, listing, decl_info=None):
               'material_cn':declaration.get('material_cn') or _extract_material_cn(attrs),
               **{key:declaration.get(key) or '' for key in ('material_en','hs_code','purpose')},
               'model':_generate_model(declaration.get('name_en') or '',dimensions_cm,listing_model),'status':1}
-    return _save_product(sku,fixed,creation)
+    return _save_product(sku,fixed,creation,listing)
 
 
 def _parse_weight_kg(attrs):

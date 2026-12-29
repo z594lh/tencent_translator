@@ -1,8 +1,23 @@
 """刊登读取、创建、更新与删除。"""
 from services.shops.clients import get_sp_api_client
 from services.listings import pricing
-from services.listings.repository import sync_listings_to_db, _get_listings_from_db, _get_listing_detail_from_db
+from services.listings.repository import sync_listings_to_db, _get_listing_detail_from_db
 from services.shops.scope import _require_shop_id, _require_shop_id_from_body
+
+
+def _refresh_after_submission(client, shop_id, sku):
+    # 提交完成后，即使读回失败也不能提示用户直接重发修改。
+    try:
+        fetched = client.get_listings_item(sku=sku, included_data=["summaries", "attributes", "issues"])
+        if fetched and fetched.get('sku') == sku:
+            _, error, _ = sync_listings_to_db(
+                shop_id, client.marketplace_id, client.seller_id, [fetched],
+                binding=(client.credential_group_id, client.region))
+            if not error:
+                return _get_listing_detail_from_db(shop_id, sku), None
+    except Exception as exc:
+        print(f"[Listing] 提交后回读失败 {type(exc).__name__}")
+    return None, "已发送请求但未能核实本地数据，请查看修改记录并重新同步，勿直接重发"
 
 
 def get_listing_detail_spapi(query_args, sku):
@@ -58,8 +73,6 @@ def create_listing(read_json):
             return ({"status": "error", "message": "缺少必填字段: attributes（必须为对象）"}), 400
 
         client = get_sp_api_client(shop_id=shop_id)
-        seller_id = client.seller_id or ''
-        marketplace_id = client.marketplace_id
         result = client.put_listings_item(
             sku=sku,
             product_type=product_type,
@@ -68,22 +81,17 @@ def create_listing(read_json):
             condition_type=condition_type
         )
 
-        fetched = client.get_listings_item(sku=sku, included_data=["summaries", "attributes", "issues"])
-        if fetched and isinstance(fetched, dict) and fetched.get('sku'):
-            synced_count, sync_error, _ = sync_listings_to_db(
-                shop_id, marketplace_id, seller_id, [fetched]
-            )
-            if sync_error:
-                print(f"[Amazon Listing] 上架后同步本地DB失败: {sync_error}")
-
-        detail = _get_listing_detail_from_db(shop_id=shop_id, sku=sku)
+        pricing.accepted_submission(result)
+        detail, warning = _refresh_after_submission(client, shop_id, sku)
 
         return ({
             "status": "success",
-            "message": "Listing 上架成功",
+            "message": warning or "Amazon 已接受上架申请，最终生效以平台处理为准",
             "data": detail
         })
 
+    except pricing.PricingError as e:
+        return ({"status": "error", "message": str(e), "data": e.details}), e.code
     except ValueError as e:
         return ({"status": "error", "message": str(e)}), 400
     except Exception as e:
@@ -111,8 +119,6 @@ def update_listing(read_json, sku):
             return ({"status": "error", "message": "缺少必填字段: attributes（必须为对象）"}), 400
 
         client = get_sp_api_client(shop_id=shop_id)
-        seller_id = client.seller_id or ''
-        marketplace_id = client.marketplace_id
         result = client.put_listings_item(
             sku=sku,
             product_type=product_type,
@@ -121,22 +127,17 @@ def update_listing(read_json, sku):
             condition_type=condition_type
         )
 
-        fetched = client.get_listings_item(sku=sku, included_data=["summaries", "attributes", "issues"])
-        if fetched and isinstance(fetched, dict) and fetched.get('sku'):
-            synced_count, sync_error, _ = sync_listings_to_db(
-                shop_id, marketplace_id, seller_id, [fetched]
-            )
-            if sync_error:
-                print(f"[Amazon Listing] 更新后同步本地DB失败: {sync_error}")
-
-        detail = _get_listing_detail_from_db(shop_id=shop_id, sku=sku)
+        pricing.accepted_submission(result)
+        detail, warning = _refresh_after_submission(client, shop_id, sku)
 
         return ({
             "status": "success",
-            "message": "Listing 更新成功",
+            "message": warning or "Amazon 已接受更新申请，最终生效以平台处理为准",
             "data": detail
         })
 
+    except pricing.PricingError as e:
+        return ({"status": "error", "message": str(e), "data": e.details}), e.code
     except ValueError as e:
         return ({"status": "error", "message": str(e)}), 400
     except Exception as e:
@@ -165,8 +166,6 @@ def patch_listing(read_json, sku):
             return ({"status": "error", "message": "价格请使用独立价格编辑面板，避免覆盖或误清除现有报价"}), 400
 
         client = get_sp_api_client(shop_id=shop_id)
-        seller_id = client.seller_id or ''
-        marketplace_id = client.marketplace_id
         result = client.patch_listings_item(
             sku=sku,
             patches=patches,
@@ -174,19 +173,11 @@ def patch_listing(read_json, sku):
         )
         submission = pricing.accepted_submission(result)
 
-        fetched = client.get_listings_item(sku=sku, included_data=["summaries", "attributes", "issues"])
-        if fetched and isinstance(fetched, dict) and fetched.get('sku'):
-            synced_count, sync_error, _ = sync_listings_to_db(
-                shop_id, marketplace_id, seller_id, [fetched]
-            )
-            if sync_error:
-                print(f"[Amazon Listing] 部分更新后同步本地DB失败: {sync_error}")
-
-        detail = _get_listing_detail_from_db(shop_id=shop_id, sku=sku)
+        detail, warning = _refresh_after_submission(client, shop_id, sku)
 
         return ({
             "status": "success",
-            "message": "Amazon已接受Listing修改提交；最终生效以平台处理及回读为准",
+            "message": warning or "Amazon已接受Listing修改提交；最终生效以平台处理及回读为准",
             "data": detail,
             "submission": submission
         })
@@ -216,14 +207,19 @@ def delete_listing(query_args, sku):
             marketplace_ids_list = [x.strip() for x in marketplace_ids.split(',') if x.strip()]
 
         client = get_sp_api_client(shop_id=shop_id)
+        if marketplace_ids_list and marketplace_ids_list != [client.marketplace_id]:
+            raise ValueError('只能删除所选店铺当前站点的 Listing')
         result = client.delete_listings_item(sku=sku, marketplace_ids=marketplace_ids_list)
+        pricing.accepted_submission(result)
 
         return ({
             "status": "success",
-            "message": "Listing 删除成功",
+            "message": "Amazon 已接受删除申请，最终生效以平台处理为准",
             "data": result
         })
 
+    except pricing.PricingError as e:
+        return ({"status": "error", "message": str(e), "data": e.details}), e.code
     except ValueError as e:
         return ({"status": "error", "message": str(e)}), 400
     except Exception as e:

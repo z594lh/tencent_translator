@@ -1,9 +1,8 @@
 """商品刊登解析、同店写入与读取。"""
 import json
+from datetime import datetime, timezone
 from core.database import get_db_connection
-from services.listings import competitors as listing_competitors
-from services.selling_prices import promotion_view
-from services.listings.bsr import attach_bsr_info, get_bsr_trend
+from services.listings.bsr import attach_bsr_info
 from services.listings.attributes import _extract_first_lang_value, _extract_first_plain_value, _extract_first_media_location
 
 
@@ -14,7 +13,15 @@ def _parse_listing_item(item, shop_id, marketplace_id, seller_id):
     attributes = item.get('attributes', {})
     issues = item.get('issues', [])
 
-    summary = summaries[0] if summaries and isinstance(summaries, list) else {}
+    matches = [entry for entry in summaries if entry.get('marketplaceId', marketplace_id) == marketplace_id]
+    if len(matches) != 1 or not sku.strip() or not isinstance(attributes, dict) or not isinstance(issues, list):
+        raise ValueError('Listing 身份或详情不完整')
+    summary = matches[0]
+    attributes = {
+        key: [entry for entry in values if not isinstance(entry, dict)
+              or entry.get('marketplace_id', marketplace_id) == marketplace_id]
+        if isinstance(values, list) else values for key, values in attributes.items()
+    }
 
     status_list = summary.get('status', []) or []
     status_str = ','.join(status_list) if isinstance(status_list, list) else str(status_list)
@@ -33,13 +40,12 @@ def _parse_listing_item(item, shop_id, marketplace_id, seller_id):
         variation_theme = attributes['variation_theme'][0].get('name')
 
     parent_sku = None
-    parentage_level = None
+    parentage_level = _extract_first_plain_value(attributes.get('parentage_level'))
     child_relationship_type = None
     rel_list = attributes.get('child_parent_sku_relationship', [])
     if rel_list and isinstance(rel_list, list):
         rel = rel_list[0]
         parent_sku = rel.get('parent_sku')
-        parentage_level = _extract_first_plain_value(attributes.get('parentage_level'))
         child_relationship_type = rel.get('child_relationship_type')
 
     list_price = None
@@ -158,7 +164,7 @@ def _parse_listing_item(item, shop_id, marketplace_id, seller_id):
     return main_row, bullets, images, issue_rows, offers
 
 
-def _sync_fnsku_to_products(fnsku_changes):
+def _sync_fnsku_to_products(fnsku_changes, shop_id, marketplace_id):
     """将 amazon_listings 中发生变化的 fnsku 同步到 products 表"""
     if not fnsku_changes:
         return
@@ -166,19 +172,26 @@ def _sync_fnsku_to_products(fnsku_changes):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            updated = 0
             for sku, fn_sku in fnsku_changes.items():
                 cursor.execute(
                     """
                     UPDATE products
                     SET fnsku = %s,
                         updated_at = NOW()
-                    WHERE seller_sku = %s
+                    WHERE seller_sku = %s AND BINARY seller_sku=BINARY %s
+                      AND (SELECT COUNT(*) FROM amazon_listings l WHERE l.sku=products.seller_sku COLLATE utf8mb4_unicode_ci
+                           AND l.is_deleted=0)=1
+                      AND EXISTS (SELECT 1 FROM amazon_listings l WHERE BINARY l.sku=BINARY products.seller_sku
+                           AND l.shop_id=%s AND l.marketplace_id=%s AND BINARY l.fn_sku=BINARY %s
+                           AND l.is_deleted=0 AND (NULLIF(products.asin,'') IS NULL OR BINARY l.asin=BINARY products.asin))
                       AND (fnsku IS NULL OR fnsku = '' OR fnsku != %s)
                     """,
-                    (fn_sku, sku, fn_sku)
+                    (fn_sku, sku, sku, shop_id, marketplace_id, fn_sku, fn_sku)
                 )
+                updated += cursor.rowcount
         conn.commit()
-        print(f"[FNSKU Sync] 已更新 {len(fnsku_changes)} 条 products fnsku")
+        print(f"[FNSKU Sync] 已更新 {updated} 条 products fnsku")
     except Exception as e:
         print(f"[FNSKU Sync] 更新 products fnsku 失败: {str(e)}")
         conn.rollback()
@@ -186,7 +199,7 @@ def _sync_fnsku_to_products(fnsku_changes):
         conn.close()
 
 
-def sync_listings_to_db(shop_id, marketplace_id, seller_id, items):
+def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None, binding=None):
     """
     批量同步 Listing 数据到数据库（含子表）
     返回: (synced_count, error, new_skus)
@@ -200,16 +213,26 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items):
     fnsku_changes = {}
     try:
         with conn.cursor() as cursor:
+            cursor.execute("""SELECT seller_id,marketplace_id,credential_group_id,region FROM amazon_shops
+                              WHERE id=%s AND status=1 LOCK IN SHARE MODE""", (shop_id,))
+            shop = cursor.fetchone()
+            if (not shop or shop['seller_id'] != seller_id or shop['marketplace_id'] != marketplace_id
+                    or (binding and (shop['credential_group_id'], shop['region'].strip().lower()) != binding)):
+                raise ValueError("店铺授权或站点已变化，请重新同步")
             all_skus = [item.get('sku', '') for item in items]
+            if len({sku.casefold() for sku in all_skus}) != len(items):
+                raise ValueError("分页中出现重复或大小写冲突的 SKU，未覆盖原数据")
             existing_rows = {}
             if all_skus:
                 placeholders = ','.join(['%s'] * len(all_skus))
                 cursor.execute(
-                    f"SELECT sku, fn_sku FROM amazon_listings WHERE shop_id = %s AND sku IN ({placeholders})",
-                    [shop_id] + all_skus
+                    f"SELECT sku, fn_sku, asin, LENGTH(attributes_json) AS attrs_size FROM amazon_listings WHERE shop_id = %s AND marketplace_id = %s AND sku IN ({placeholders}) FOR UPDATE",
+                    [shop_id, marketplace_id] + all_skus
                 )
                 existing_rows = {row['sku']: row for row in cursor.fetchall()}
             existing_skus = set(existing_rows.keys())
+            if existing_skus.difference(all_skus):
+                raise ValueError("SKU 大小写或排序规则冲突，未覆盖原数据")
 
             for item in items:
                 main_row, bullets, images, issues, offers = _parse_listing_item(
@@ -218,6 +241,10 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items):
 
                 sku = main_row['sku']
 
+                prior = existing_rows.get(sku)
+                if prior and ((prior['asin'] and not main_row['asin']) or
+                              ((prior['attrs_size'] or 0) > 2 and main_row['attributes_json'] == '{}')):
+                    raise ValueError(f'{sku} 缺少原有 ASIN 或属性，保留原数据')
                 if sku not in existing_skus:
                     new_skus.append(sku)
 
@@ -341,6 +368,12 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items):
 
                 count += 1
 
+            if full is not None:
+                # 分页校验通过后，写入与软删必须同时生效。
+                cursor.execute(f"""UPDATE amazon_listings SET is_deleted=1
+                    WHERE shop_id=%s AND marketplace_id=%s AND is_deleted=0
+                    AND sku NOT IN ({placeholders})""", [shop_id, marketplace_id] + all_skus)
+                full['deleted'] = cursor.rowcount
             conn.commit()
     except Exception as e:
         conn.rollback()
@@ -349,163 +382,95 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items):
         conn.close()
 
     # 同步 fnsku 变化到 products 表（与 listing 主事务隔离，失败不影响 listing 同步）
-    _sync_fnsku_to_products(fnsku_changes)
+    _sync_fnsku_to_products(fnsku_changes, shop_id, marketplace_id)
 
     return count, None, new_skus
 
 
-def _get_listings_from_db(shop_id, sku=None, asin=None, product_type=None, status=None,
-                          parent_sku=None, keyword=None, has_issues=None, page=1, page_size=20):
-    """从数据库分页查询 Listing 列表"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            conditions = ["l.shop_id = %s", "l.is_deleted = 0"]
-            params = [shop_id]
-
-            if sku:
-                conditions.append("l.sku = %s")
-                params.append(sku)
-            if asin:
-                conditions.append("l.asin = %s")
-                params.append(asin)
-            if product_type:
-                conditions.append("l.product_type = %s")
-                params.append(product_type)
-            if status:
-                conditions.append("l.status LIKE %s")
-                params.append(f"%{status}%")
-            if parent_sku:
-                conditions.append("l.parent_sku = %s")
-                params.append(parent_sku)
-            if keyword:
-                conditions.append("(l.item_name LIKE %s OR l.brand LIKE %s OR l.sku LIKE %s)")
-                like = f"%{keyword}%"
-                params.extend([like, like, like])
-            if has_issues and has_issues.lower() in ('1', 'true', 'yes', 'on'):
-                conditions.append(
-                    "EXISTS (SELECT 1 FROM amazon_listing_issues WHERE shop_id = l.shop_id AND sku = l.sku)"
-                )
-            where_clause = " AND ".join(conditions)
-
-            cursor.execute(f"SELECT COUNT(*) as total FROM amazon_listings l WHERE {where_clause}", tuple(params))
-            total = cursor.fetchone()['total']
-
-            offset = (page - 1) * page_size
-            sql = f"""
-                SELECT
-                    l.id, l.shop_id, l.marketplace_id, l.seller_id, l.sku, l.asin, l.product_type,
-                    l.condition_type, l.status, l.fn_sku, l.item_name, l.title_differentiation, l.brand,
-                    l.created_date, l.last_updated_date,
-                    l.main_image_url, l.main_image_height, l.main_image_width,
-                    o.our_price,
-                    o.discounted_price,
-                    o.currency,
-                    l.number_of_items,
-                    l.parent_sku, l.parentage_level, l.child_relationship_type, l.variation_theme,
-                    l.country_of_origin, l.manufacturer,
-                    l.sync_time, l.created_at, l.updated_at
-                FROM amazon_listings l
-                LEFT JOIN amazon_listing_offers o
-                    ON o.shop_id = l.shop_id AND o.sku = l.sku AND o.audience = 'ALL'
-                    AND o.id = (
-                        SELECT MIN(o2.id) FROM amazon_listing_offers o2
-                        WHERE o2.shop_id = l.shop_id AND o2.sku = l.sku AND o2.audience = 'ALL'
-                    )
-                WHERE {where_clause}
-                ORDER BY l.created_date DESC, l.last_updated_date DESC
-                LIMIT %s OFFSET %s
-            """
-            cursor.execute(sql, tuple(params + [page_size, offset]))
-            rows = cursor.fetchall()
-
-            # 当前页批量补充商品摘要，详情按需查询。
-            listing_competitors.attach(cursor, rows)
-            promotion_view.attach_summaries(cursor, shop_id, rows)
-            if rows:
-                skus = [r['sku'] for r in rows]
-                placeholders = ','.join(['%s'] * len(skus))
-                cursor.execute(f"""
-                    SELECT sku, issue_code, message, severity
-                    FROM amazon_listing_issues
-                    WHERE shop_id = %s AND sku IN ({placeholders})
-                    ORDER BY id ASC
-                """, (shop_id, *skus))
-                issues = cursor.fetchall()
-
-                issues_map = {}
-                for iss in issues:
-                    issues_map.setdefault(iss['sku'], []).append({
-                        'issue_code': iss['issue_code'],
-                        'message': iss['message'],
-                        'severity': iss['severity']
-                    })
-
-                for r in rows:
-                    r['issues'] = issues_map.get(r['sku'], [])
-
-            # 附加 BSR 摘要（当前排名 + 相对昨日涨跌）
-            if rows:
-                attach_bsr_info(rows)
-
-            return {
-                "list": rows,
-                "total": total,
-                "page": page,
-                "page_size": page_size
-            }
-    finally:
-        conn.close()
+def pricing_input(shop_id, sku):
+    """只读在用刊登的报价，不加载文案图片等大字段，也不创建平台客户端。"""
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute("""
+            SELECT l.shop_id,l.sku,l.marketplace_id,l.product_type,l.status,l.issues_json,
+                   s.seller_id,s.credential_group_id,LOWER(s.region) region,
+                   CASE WHEN JSON_VALID(l.attributes_json)
+                     THEN JSON_EXTRACT(l.attributes_json,'$.purchasable_offer') END offers_json
+            FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND s.status=1
+              AND BINARY s.marketplace_id=BINARY l.marketplace_id AND BINARY s.seller_id=BINARY l.seller_id
+            WHERE l.shop_id=%s AND l.sku=%s AND BINARY l.sku=BINARY %s AND l.is_deleted=0
+        """, (shop_id, sku, sku))
+        return cur.fetchone()
 
 
-def _get_listing_detail_from_db(shop_id, sku):
+def get_variant_inputs(shop_id, skus):
+    """预览和提交共用同一批刊登快照，避免逐个加载图片、排名及报价。"""
+    if not skus:
+        return {}
+    marks = ','.join(['%s'] * len(skus))
+    with get_db_connection() as conn, conn.cursor() as cur:
+        cur.execute(f"""
+            SELECT l.id,l.sku,l.parent_sku,l.marketplace_id,l.product_type,l.attributes_json,
+                   s.seller_id,s.credential_group_id,s.region
+            FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND s.status=1
+             AND BINARY s.marketplace_id=BINARY l.marketplace_id AND BINARY s.seller_id=BINARY l.seller_id
+            WHERE l.shop_id=%s AND l.is_deleted=0 AND l.sku IN ({marks})
+        """, [shop_id, *skus])
+        return {r['sku']: r for r in cur.fetchall()}
+
+
+def _get_listing_detail_from_db(shop_id, sku, *, rank_only=False):
     """从数据库查询单个 Listing 详情（含子表）"""
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT * FROM amazon_listings
-                WHERE shop_id = %s AND sku = %s AND is_deleted = 0
-            """, (shop_id, sku))
+            fields = "l.asin,l.marketplace_id" if rank_only else "l.*"
+            cursor.execute(f"""
+                SELECT {fields} FROM amazon_listings l JOIN amazon_shops s
+                ON s.id=l.shop_id AND BINARY s.marketplace_id=BINARY l.marketplace_id
+                AND BINARY s.seller_id=BINARY l.seller_id
+                WHERE l.shop_id=%s AND l.sku=%s AND BINARY l.sku=BINARY %s AND l.is_deleted=0
+            """, (shop_id, sku, sku))
             row = cursor.fetchone()
-
+            if row and rank_only:
+                attach_bsr_info([row], cursor)
+                return row
             if not row:
                 return None
 
             cursor.execute("""
                 SELECT sort_order, content, language_tag
                 FROM amazon_listing_bullets
-                WHERE shop_id = %s AND sku = %s
+                WHERE shop_id = %s AND sku = %s AND marketplace_id = %s AND BINARY sku=BINARY %s
                 ORDER BY sort_order ASC
-            """, (shop_id, sku))
+            """, (shop_id, sku, row["marketplace_id"], sku))
             row['bullets'] = cursor.fetchall()
 
             cursor.execute("""
                 SELECT image_type, media_location, sort_order
                 FROM amazon_listing_images
-                WHERE shop_id = %s AND sku = %s
+                WHERE shop_id = %s AND sku = %s AND marketplace_id = %s AND BINARY sku=BINARY %s
                 ORDER BY sort_order ASC
-            """, (shop_id, sku))
+            """, (shop_id, sku, row["marketplace_id"], sku))
             row['images'] = cursor.fetchall()
 
             cursor.execute("""
                 SELECT issue_code, message, severity
                 FROM amazon_listing_issues
-                WHERE shop_id = %s AND sku = %s
+                WHERE shop_id = %s AND sku = %s AND marketplace_id = %s AND BINARY sku=BINARY %s
                 ORDER BY id ASC
-            """, (shop_id, sku))
+            """, (shop_id, sku, row["marketplace_id"], sku))
             row['issues'] = cursor.fetchall()
 
             cursor.execute("""
                 SELECT currency, audience, our_price, discounted_price, start_at, end_at
                 FROM amazon_listing_offers
-                WHERE shop_id = %s AND sku = %s
+                WHERE shop_id = %s AND sku = %s AND marketplace_id = %s AND BINARY sku=BINARY %s
                 ORDER BY id ASC
-            """, (shop_id, sku))
+            """, (shop_id, sku, row["marketplace_id"], sku))
             row['offers'] = cursor.fetchall()
 
             # 附加 BSR 摘要
-            attach_bsr_info([row])
+            attach_bsr_info([row], cursor)
 
             return row
     finally:
@@ -516,10 +481,5 @@ def _iso_to_datetime(iso_str):
     """将 ISO 8601 时间字符串转为 MySQL DATETIME 格式"""
     if not iso_str:
         return None
-    if isinstance(iso_str, str):
-        iso_str = iso_str.replace('Z', '')
-        if '+' in iso_str:
-            iso_str = iso_str.split('+')[0]
-        if '.' in iso_str:
-            iso_str = iso_str.split('.')[0]
-    return iso_str
+    value = datetime.fromisoformat(str(iso_str).replace('Z', '+00:00'))
+    return value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value

@@ -88,13 +88,17 @@ CATALOG = """FROM v_inventory_classified i
 
 
 def catalog(cur,a, *, include_history=False):
+    return catalog_by_scope(cur,(a.scope,),include_history=include_history)
+
+
+def catalog_by_scope(cur,scopes, *, include_history=False):
     scope = '' if include_history else " AND i.catalog_state<>'history'"
     cur.execute(f"""SELECT i.shop_id,i.marketplace_id,i.seller_sku sku,i.seller_sku,i.asin,i.fn_sku,
         i.fulfillable_quantity,i.inbound_working_quantity,i.inbound_shipped_quantity,i.inbound_receiving_quantity,
         i.reserved_total,i.unfulfillable_total,i.researching_total,i.total_quantity,i.sync_time,i.missing_since,
         {PRODUCT_NAME} product_name,i.catalog_state,i.listing_issue,
         i.product_name amazon_name,i.listing_image image,i.listing_date,IF(p.status=1,p.id,NULL) product_id
-        {CATALOG} WHERE i.binding_key=%s {scope} ORDER BY i.seller_sku""",(a.scope,))
+        {CATALOG} WHERE i.binding_key IN %s {scope} ORDER BY i.shop_id,i.seller_sku""",(scopes,))
     return list(cur.fetchall())
 
 

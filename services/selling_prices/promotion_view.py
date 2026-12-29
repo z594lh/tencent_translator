@@ -66,7 +66,7 @@ def _in_utc(value):
     return value.replace(tzinfo=timezone.utc).isoformat() if value else None
 
 
-def _snapshot_rows(cur, account, at):
+def _snapshot_rows(cur, account, at, *, source=None):
     latest = repo.snapshot_record(cur, account, at)
     last_success = latest
     if latest and latest['status'] != 'ready':
@@ -82,15 +82,22 @@ def _snapshot_rows(cur, account, at):
     rows = []
     if last_success:
         data = json.loads(last_success['payload_json'])
+        if source is not None and state in ('stale', 'failed'):
+            # 旧活动只能配同一份快照中的报价。重复身份不取任意一条。
+            for item in data.get('products') or []:
+                key = (item.get('sku'), item.get('asin'))
+                source['offers'][key] = None if key in source['offers'] else item.get('offers')
         for promotion in data['promotions']:
             row = _project(promotion, account[1])
             if row:
                 rows.append(row)
+                if source is not None:
+                    source['promotions'].append(promotion)
     return {'state': state, 'snapshot_at': _in_utc(captured),
             'last_attempt_at': _in_utc(latest['captured_at']) if latest else None, 'rows': rows}
 
 
-def attach_summaries(cur, shop_id, listings, *, at=None):
+def attach_summaries(cur, shop_id, listings, *, at=None, pricing=None):
     """一页共用同一快照，只附加标签所需数据，点击时才查询活动详情。"""
     if not listings:
         return
@@ -99,22 +106,32 @@ def attach_summaries(cur, shop_id, listings, *, at=None):
         account = repo.scope(cur, shop_id)
     except ValueError:
         return
+    source = {'promotions': [], 'offers': {}} if pricing is not None else None
     try:
-        data = _snapshot_rows(cur, account, at)
+        data = _snapshot_rows(cur, account, at, source=source)
     except MySQLError as exc:
         # 列表可先于促销快照表发布，缺表时仍正常显示商品。
         if exc.args and exc.args[0] == 1146:
             return
         raise
     available = []
-    for row in data['rows']:
+    for index, row in enumerate(data['rows']):
         end = instant(row['schedule'].get('endDate'))
         if row.get('status') in ('RUNNING', 'UPCOMING') and (end is None or at < end):
-            available.append(row)
+            available.append((index, row))
     for listing in listings:
         if listing['marketplace_id'] != account[1]:
             continue
-        matches = [row for row in available if _matches(row, listing)]
+        indices = [index for index, row in available if _matches(row, listing)]
+        matches = [data['rows'][index] for index in indices]
+        if pricing is not None:
+            listing['activity_sync_state'] = data['state']
+            listing['activity_snapshot_at'] = data['snapshot_at']
+            listing['activity_attempt_at'] = data['last_attempt_at']
+            if matches:
+                key = (listing['sku'], listing['asin'])
+                pricing[listing['id']] = ([source['promotions'][index] for index in indices],
+                                          source['offers'].get(key))
         if matches:
             listing['promotion_summary'] = {
                 'count': len(matches),

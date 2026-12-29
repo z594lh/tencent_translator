@@ -3,37 +3,25 @@ import json
 from core.database import get_db_connection
 
 
-# Marketplace ID -> 前台域名映射
-MARKETPLACE_DOMAINS = {
-    "ATVPDKIKX0DER": "www.amazon.com",
-    "A1F83G8C2ARO7P": "www.amazon.co.uk",
-    "A1PA6795UKMFR9": "www.amazon.de",
-    "A1VC38T7YXB528": "www.amazon.co.jp",
-    "A1RKKUPIHCS9HS": "www.amazon.es",
-    "APJ6JRA9NG5V4": "www.amazon.it",
-    "A13V1IB3VIYZZH": "www.amazon.fr",
-    "A2EUQ1WTGCTBG2": "www.amazon.ca",
-    "A1FZM1EM31CLB6": "www.amazon.pl",
-    "A19VAU5U6O6R6C": "www.amazon.se",
+# Amazon Store Identifiers。商品链接与排名采集必须使用同一站点。
+# https://developer-docs.amazon/sp-api/docs/store-identifiers
+_STORES = {
+    "na": {"ATVPDKIKX0DER":"com", "A2EUQ1WTGCTBG2":"ca", "A1AM78C64UM0Y8":"com.mx",
+           "A2Q3Y263D00KWC":"com.br"},
+    "eu": {"A1F83G8C2ARO7P":"co.uk", "A1PA6795UKMFR9":"de", "A1RKKUPIHCS9HS":"es",
+           "APJ6JRA9NG5V4":"it", "A13V1IB3VIYZZH":"fr", "A1C3SOZRARQ6R3":"pl",
+           "A2NODRKZP88ZB9":"se", "A28R8C7NBKEWEA":"ie", "AMEN7PMS3EDWL":"com.be",
+           "A1805IZSGTT6HS":"nl", "AE08WJ6YKNBMC":"co.za", "ARBP9OOSHTCHU":"eg",
+           "A33AVAJ2PDY3EV":"com.tr", "A17E79C6D8DWNP":"sa", "A2VIGQ35RCS4UG":"ae",
+           "A21TJRUUN4KGV":"in"},
+    "fe": {"A1VC38T7YXB528":"co.jp", "A19VAU5U5O7RUS":"sg", "A39IBJ37TRP1C6":"com.au"},
 }
-
-
-_REGION_BY_MARKETPLACE = {
-    "ATVPDKIKX0DER": "na",
-    "A2EUQ1WTGCTBG2": "na",
-    "A1F83G8C2ARO7P": "eu",
-    "A1PA6795UKMFR9": "eu",
-    "A1VC38T7YXB528": "fe",
-    "A1RKKUPIHCS9HS": "eu",
-    "APJ6JRA9NG5V4": "eu",
-    "A13V1IB3VIYZZH": "eu",
-    "A1FZM1EM31CLB6": "eu",
-    "A19VAU5U6O6R6C": "eu",
-}
+MARKETPLACE_DOMAINS = {key: 'www.amazon.' + suffix for group in _STORES.values() for key, suffix in group.items()}
+_REGION_BY_MARKETPLACE = {key: region for region, group in _STORES.items() for key in group}
 
 
 def _get_sales_domain(marketplace_id):
-    return MARKETPLACE_DOMAINS.get(marketplace_id, 'www.amazon.com')
+    return MARKETPLACE_DOMAINS.get(marketplace_id)
 
 
 def _parse_sub_category(rec):
@@ -60,7 +48,7 @@ def _trend_rank(rec, use_sub):
     return rec['bsr_rank']
 
 
-def attach_bsr_info(rows):
+def attach_bsr_info(rows, cursor=None):
     """
     为 Listing 行列表附加 BSR 摘要字段（就地修改 rows 中的每个 dict）。
     供 listing 列表/详情接口复用。
@@ -77,25 +65,26 @@ def attach_bsr_info(rows):
     if not rows:
         return rows
 
-    asin_set = list({str(r.get('asin') or '').strip() for r in rows if r.get('asin')})
-    asin_set = [a for a in asin_set if a]
-    if not asin_set:
-        return rows
+    pairs = sorted({(r['asin'].strip(), r['marketplace_id']) for r in rows
+                    if r.get('asin') and r.get('marketplace_id')})
+    records = []
+    if cursor is None:
+        conn = get_db_connection()
+        try:
+            with conn.cursor() as cur:
+                return attach_bsr_info(rows, cur)
+        finally:
+            conn.close()
 
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            placeholders = ','.join(['%s'] * len(asin_set))
-            cursor.execute(f"""
-                SELECT asin, marketplace_id, record_date, bsr_rank, bsr_category, bsr_categories_json
-                FROM asin_bsr_records
-                WHERE asin IN ({placeholders})
-                  AND status = 'ok' AND bsr_rank IS NOT NULL
-                ORDER BY record_date ASC
-            """, asin_set)
-            records = cursor.fetchall()
-    finally:
-        conn.close()
+    # MySQL 5.7 利用 asin + marketplace_id + record_date 索引，按页批量读取各自最后两个有效点。
+    for start in range(0, len(pairs), 80):
+        batch = pairs[start:start + 80]
+        part = """(SELECT asin, marketplace_id, record_date, bsr_rank, bsr_category, bsr_categories_json
+                   FROM asin_bsr_records WHERE asin=%s AND marketplace_id=%s
+                   AND status='ok' AND bsr_rank IS NOT NULL ORDER BY record_date DESC LIMIT 2)"""
+        cursor.execute(' UNION ALL '.join([part] * len(batch)), [v for pair in batch for v in pair])
+        records.extend(cursor.fetchall())
+    records.sort(key=lambda rec: rec['record_date'])
 
     by_asin = {}
     for rec in records:
@@ -117,10 +106,8 @@ def attach_bsr_info(rows):
         if not series:
             continue
 
-        mp = (r.get('marketplace_id') or 'ATVPDKIKX0DER').strip()
+        mp = (r.get('marketplace_id') or '').strip()
         mp_series = [s for s in series if (s['marketplace_id'] or '') == mp]
-        if not mp_series:
-            mp_series = series
         if not mp_series:
             continue
 
@@ -137,7 +124,9 @@ def attach_bsr_info(rows):
             use_sub = r['bsr_sub_rank'] is not None
             curr_rank = _trend_rank(latest, use_sub)
             prev_rank = _trend_rank(prev, use_sub)
-            if prev_rank:
+            same_category = (r['bsr_sub_category'] == _parse_sub_category(prev)[1] if use_sub
+                             else r['bsr_category'] == prev['bsr_category'])
+            if prev_rank and same_category:
                 r['bsr_prev_rank'] = prev_rank
                 r['bsr_change_pct'] = round((prev_rank - curr_rank) / prev_rank * 100, 1)
                 if curr_rank < prev_rank:

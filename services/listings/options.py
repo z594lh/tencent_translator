@@ -17,9 +17,10 @@ def option_amazon_listing_variants(query_args, sku):
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""
-                    SELECT parent_sku, parentage_level
-                    FROM amazon_listings
-                    WHERE shop_id = %s AND sku = %s AND is_deleted = 0
+                    SELECT l.parent_sku, l.parentage_level, l.marketplace_id, l.seller_id
+                    FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id
+                     AND BINARY s.marketplace_id=BINARY l.marketplace_id AND BINARY s.seller_id=BINARY l.seller_id
+                    WHERE l.shop_id = %s AND BINARY l.sku = BINARY %s AND l.is_deleted = 0
                 """, (shop_id, sku))
                 row = cursor.fetchone()
 
@@ -27,6 +28,8 @@ def option_amazon_listing_variants(query_args, sku):
                     return ({"status": "error", "message": f"Listing {sku} 不存在"}), 404
 
                 parent_sku = (row.get('parent_sku') or '').strip()
+                if row['parentage_level'] in ('parent', 'variation_parent'):
+                    parent_sku = sku
                 if not parent_sku:
                     return ({
                         "status": "success",
@@ -34,13 +37,13 @@ def option_amazon_listing_variants(query_args, sku):
                     })
 
                 cursor.execute("""
-                    SELECT l.sku, l.item_name, l.asin, l.parent_sku, l.marketplace_id, l.status, l.parentage_level,
+                    SELECT l.main_image_url,l.sku, l.item_name, l.asin, l.parent_sku, l.marketplace_id, l.status, l.parentage_level,
                            COALESCE(p.product_name, '') AS product_name
                     FROM amazon_listings l
-                    LEFT JOIN products p ON p.seller_sku COLLATE utf8mb4_unicode_ci = l.sku AND p.status = 1
-                    WHERE l.shop_id = %s AND l.parent_sku = %s AND l.sku != %s AND l.is_deleted = 0
+                    LEFT JOIN products p ON p.seller_sku COLLATE utf8mb4_unicode_ci = l.sku AND p.status = 1 AND BINARY p.seller_sku=BINARY l.sku AND (NULLIF(p.asin,'') IS NULL OR BINARY p.asin=BINARY l.asin)
+                    WHERE l.shop_id = %s AND l.marketplace_id=%s AND BINARY l.seller_id=BINARY %s AND BINARY l.parent_sku = BINARY %s AND l.sku != %s AND l.is_deleted = 0
                     ORDER BY l.sku ASC
-                """, (shop_id, parent_sku, sku))
+                """, (shop_id, row["marketplace_id"], row["seller_id"], parent_sku, sku))
                 variants = cursor.fetchall()
 
                 return ({

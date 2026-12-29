@@ -29,15 +29,15 @@ def status(cur,a):
     return dict(latest=latest,full_at=success['finished_at'] if success else None,zone=a.zone.key)
 
 
-def history_directory(cur,a,args,page,size):
+def history_directory(cur,scopes,args,page,size):
     """历史侧栏只读一页身份信息，不随翻页扫描订单或计算全店周转。"""
     state = args.get('status') or 'all'
     predicates = {'all':"i.catalog_state<>'history'",'history':"i.catalog_state='history'",
                   'exception':"i.catalog_state='exception'"}
     if state not in predicates:
         raise ValueError('请选择当前商品、异常库存或历史商品')
-    where = ' WHERE i.binding_key=%s'
-    params = [a.scope]
+    where = ' WHERE i.binding_key IN %s'
+    params = [scopes]
     for field in ('asin','seller_sku'):
         if args.get(field):
             where += f' AND BINARY i.{field}=%s'
@@ -51,12 +51,12 @@ def history_directory(cur,a,args,page,size):
         {where} GROUP BY i.catalog_state""",params)
     counts = Counter({row['catalog_state']:row['n'] for row in cur.fetchall()})
     counts['all'] = counts['active']+counts['exception']
-    cur.execute(f"""SELECT i.seller_sku sku,i.asin,i.catalog_state,i.listing_issue,i.missing_since,
+    cur.execute(f"""SELECT i.shop_id,i.marketplace_id,i.seller_sku sku,i.asin,i.catalog_state,i.listing_issue,i.missing_since,
         {metrics.PRODUCT_NAME} product_name {metrics.CATALOG} {where} AND {predicates[state]}
-        ORDER BY (i.catalog_state='exception') DESC,i.seller_sku LIMIT %s OFFSET %s""",
+        ORDER BY (i.catalog_state='exception') DESC,i.seller_sku,i.shop_id LIMIT %s OFFSET %s""",
         (*params,size,(page-1)*size))
     return dict(list=list(cur.fetchall()),total=counts[state],page=page,page_size=size,
-                counts=dict(counts),**status(cur,a))
+                counts=dict(counts))
 
 
 def _params(args):
@@ -97,12 +97,42 @@ def overview(cur,a,args):
     """只查库存实物和归属，不依赖订单、成本或销售策略。"""
     page,size = _params(args)
     view = args.get('view','overview')
+    shops,skipped = ({a.id:a},[]) if a else repository.workspace_accounts(cur)
+    scopes = tuple(shop.scope for shop in shops.values()) or (None,)
     if view=='history':
-        return history_directory(cur,a,args,page,size)
-    if view!='overview':
+        result = history_directory(cur,scopes,args,page,size)
+    elif view=='overview':
+        result = _stock_page(cur,scopes,args)
+    else:
         raise ValueError('库存视图无效')
-    rows = metrics.catalog(cur,a,include_history=True)
-    ownership_repository.attach(cur,rows,datetime.utcnow())
+    for row in result['list']:
+        shop = shops[row['shop_id']]
+        row.update(shop_name=shop.name,zone=shop.zone.key)
+    if a:
+        result.update(status(cur,a))
+    else:
+        result.update(shops=_sync_states(cur,shops,scopes),skipped=skipped)
+    return result
+
+
+def _sync_states(cur,shops,scopes):
+    """跨店只读取各自最近一次任务和最近一次全量成功时间。"""
+    cur.execute("""SELECT r.binding_key,r.status,r.error_message,x.full_at
+        FROM amazon_inventory_sync_runs r JOIN (
+            SELECT binding_key,MAX(id) last_id,
+                MAX(CASE WHEN status='success' AND mode='full' THEN finished_at END) full_at
+            FROM amazon_inventory_sync_runs WHERE binding_key IN %s GROUP BY binding_key
+        ) x ON x.last_id=r.id""",(scopes,))
+    states = {r.pop('binding_key'):r for r in cur.fetchall()}
+    return [dict(shop_id=a.id,shop_name=a.name,marketplace_id=a.market,
+                 **states.get(a.scope,{})) for a in shops.values()]
+
+
+def _stock_page(cur,scopes,args):
+    rows = metrics.catalog_by_scope(cur,scopes,include_history=True)
+    now = datetime.utcnow()
+    for start in range(0,len(rows),500):
+        ownership_repository.attach(cur,rows[start:start+500],now)
     owners,base,historical = {},[],[]
     for r in rows:
         owner = r.pop('ownership')['current'] or {}
@@ -130,8 +160,8 @@ def overview(cur,a,args):
         base = [r for r in base if not r['missing_since'] and (r[flag] or 0)>0]
     elif flag=='zero':
         base = [r for r in base if not r['missing_since'] and r['current_stock']==0]
-    result = _page(base,args,lambda r:(r['catalog_state']!='exception',not r['missing_since'],-r['current_stock'],r['sku']))
-    return dict(**result,counts=counts,totals=totals,owners=owners,**status(cur,a))
+    result = _page(base,args,lambda r:(r['catalog_state']!='exception',not r['missing_since'],-r['current_stock'],r['sku'],r['shop_id']))
+    return dict(**result,counts=counts,totals=totals,owners=owners)
 
 
 def _analysis_rows(cur,a,view,args,inventory):

@@ -20,7 +20,7 @@ OPERATIONS = {'price', 'text', 'images', 'variants', 'create', 'update', 'delete
 STATUSES = {'submitting', 'accepted', 'rejected', 'unknown'}
 LABELS = {'item_name': '商品标题', 'title_differentiation': '商品亮点', 'product_description': '商品描述',
           'bullet_point': '五点描述', 'generic_keyword': '搜索关键字', 'main_product_image_locator': '主图',
-          'purchasable_offer': '报价配置', 'our_price': '普通价', 'discounted_price': '促销价',
+          'purchasable_offer': '报价配置', 'our_price': '普通价', 'discounted_price': '限时售价',
           'minimum_seller_allowed_price': '最低允许价', 'maximum_seller_allowed_price': '最高允许价', 'map_price': '最低广告价MAP'}
 LABELS.update({f'other_product_image_locator_{i}': f'副图 {i}' for i in range(1, 9)})
 

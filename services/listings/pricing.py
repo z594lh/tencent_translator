@@ -1,4 +1,4 @@
-"""Listing价格定向编辑：实时快照、显式清除、提交回执与只读核实。"""
+"""Listing价格定向编辑：本地预填、实时核对、显式清除、提交回执与只读核实。"""
 import copy
 import hashlib
 import json
@@ -12,12 +12,12 @@ from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 from services.shops.repository import get_shop_by_id
 from services.shops.clients import get_sp_api_client
 from core.database import get_db_connection
-from services.listings import history
+from services.listings import history, repository
 
 FIELDS = {'standard_price': 'our_price', 'sale_price': 'discounted_price',
           'minimum_price': 'minimum_seller_allowed_price', 'maximum_price': 'maximum_seller_allowed_price',
           'map_price': 'map_price'}
-LABELS = {'standard_price': '普通价', 'sale_price': '促销价', 'minimum_price': '最低允许价',
+LABELS = {'standard_price': '普通价', 'sale_price': '限时售价', 'minimum_price': '最低允许价',
           'maximum_price': '最高允许价', 'map_price': '最低广告价MAP'}
 ZERO_DIGITS = {'JPY', 'KRW', 'VND', 'CLP'}
 THREE_DIGITS = {'BHD', 'KWD', 'OMR', 'TND', 'IQD', 'LYD'}
@@ -40,7 +40,7 @@ def instant(value):
         if parsed.tzinfo is None: raise ValueError()
         return parsed.astimezone(timezone.utc)
     except (ValueError, TypeError):
-        raise PricingError('促销时间须带时区，请重新选择起止时间') from None
+        raise PricingError('限时售价时间须带时区，请重新选择起止时间') from None
 
 
 def money(value, currency, label):
@@ -62,7 +62,8 @@ def account(shop_id, sku):
     shop = get_shop_by_id(int(shop_id))
     if not shop: raise PricingError('店铺不存在或已停用', 404)
     client = get_sp_api_client(int(shop_id))
-    if (client.region, client.marketplace_id, client.seller_id) != (shop['region'].lower(), shop['marketplace_id'], shop['seller_id']):
+    if ((client.region, client.marketplace_id, client.seller_id, client.credential_group_id)
+            != (shop['region'].lower(), shop['marketplace_id'], shop['seller_id'], shop['credential_group_id'])):
         raise PricingError('店铺、区域或站点不一致，未执行价格操作', 409)
     return client, {'shop_id': int(shop_id), 'sku': sku, 'marketplace_id': client.marketplace_id,
                     'region': client.region, 'seller_id': client.seller_id,
@@ -107,6 +108,11 @@ def read(client, ctx):
     if len(summaries) != 1 or not summaries[0].get('productType'):
         raise PricingError('无法确认当前站点商品类型，未执行操作', 409)
     offers = (raw.get('attributes') or {}).get('purchasable_offer') or []
+    return _snapshot(ctx, summaries[0], offers, raw.get('issues'), raw.get('offers') or [])
+
+
+def _snapshot(ctx, summary, offers, issues, effective):
+    """本地和实时共用完整报价版本，包含企业价、规则和排期，不含展示时间。"""
     if not isinstance(offers, list) or any(not isinstance(row, dict) for row in offers):
         raise PricingError('平台价格结构异常，未执行操作', 502)
     audience = ctx.get('audience', 'ALL')
@@ -116,14 +122,14 @@ def read(client, ctx):
         raise PricingError('当前站点没有唯一指定受众报价，不能使用其他报价代替，请在Amazon核对', 409)
     offer = primary[0]
     snapshot = {key: ctx[key] for key in ('shop_id', 'sku', 'marketplace_id', 'region', 'credential_group_id')}
-    snapshot.update(currency=offer['currency'], product_type=summaries[0]['productType'],
+    snapshot.update(currency=offer['currency'], product_type=summary['productType'],
                     fields={key: field_info(offer, attr) for key, attr in FIELDS.items()},
                     automatic_pricing=bool(offer.get('automated_pricing_merchandising_rule_plan')),
                     business_offers=[{'currency': row.get('currency'), 'price': field_info(row, 'our_price')}
                                      for row in offers if row.get('marketplace_id') == ctx['marketplace_id'] and row.get('audience') == 'B2B'],
-                    effective_offers=[row for row in raw.get('offers', []) if row.get('marketplaceId') == ctx['marketplace_id']],
-                    issues=safe_issues(raw.get('issues')), fetched_at=datetime.now(timezone.utc).isoformat())
-    snapshot['listing_status'] = summaries[0].get('status', [])
+                    effective_offers=[row for row in (effective or []) if row.get('marketplaceId') == ctx['marketplace_id']],
+                    issues=safe_issues(issues), fetched_at=datetime.now(timezone.utc).isoformat() if effective is not None else None)
+    snapshot['listing_status'] = summary.get('status', [])
     snapshot['offer_start_at'] = (offer.get('start_at') or {}).get('value')
     snapshot['offer_end_at'] = (offer.get('end_at') or {}).get('value')
     snapshot['version'] = digest([ctx, snapshot['product_type'], sorted(canonical(offers),
@@ -131,9 +137,33 @@ def read(client, ctx):
     return snapshot, offers, offer
 
 
-def get_pricing(shop_id, sku):
+def _local_pricing(shop_id, sku):
+    row = repository.pricing_input(shop_id, sku)
+    if not row or not row['product_type'] or not row['offers_json']:
+        return None
+    ctx = {k: row[k] for k in ('shop_id','sku','marketplace_id','seller_id','region','credential_group_id')}
+    summary = {'productType': row['product_type'], 'status': (row['status'] or '').split(',')}
+    try:
+        offers = json.loads(row['offers_json'])
+        issues = json.loads(row['issues_json'] or '[]')
+        snapshot, _, _ = _snapshot(ctx, summary, offers, issues, None)
+    except (ValueError, TypeError, AttributeError):
+        # 不用建议零售价、企业价或零散金额拼凑缺少排期和规则的编辑版本。
+        return None
+    if not any(field['configured'] for field in snapshot['fields'].values()):
+        return None
+    snapshot['source'] = 'local'
+    return snapshot
+
+
+def get_pricing(shop_id, sku, *, refresh=False):
+    if not refresh:
+        cached = _local_pricing(shop_id, sku)
+        if cached:
+            return cached
     client, ctx = account(shop_id, sku)
     snapshot, offers, _ = read(client, ctx)
+    snapshot['source'] = 'live'
     cache_pricing(ctx, snapshot, offers)
     return snapshot
 
@@ -144,22 +174,29 @@ def cache_pricing(ctx, snapshot, offers):
     try:
         connection = get_db_connection()
         with connection.cursor() as cursor:
-            cursor.execute('SELECT attributes_json FROM amazon_listings WHERE shop_id=%s AND sku=%s AND marketplace_id=%s FOR UPDATE',
-                           (ctx['shop_id'], ctx['sku'], ctx['marketplace_id']))
+            cursor.execute("""SELECT l.id,l.attributes_json FROM amazon_listings l
+                JOIN amazon_shops s ON s.id=l.shop_id AND s.status=1
+                AND BINARY s.seller_id=BINARY l.seller_id AND BINARY s.marketplace_id=BINARY l.marketplace_id
+                WHERE l.shop_id=%s AND l.sku=%s AND BINARY l.sku=BINARY %s AND l.is_deleted=0
+                AND l.marketplace_id=%s AND BINARY l.seller_id=BINARY %s
+                AND s.credential_group_id=%s AND LOWER(s.region)=%s FOR UPDATE""",
+                (ctx['shop_id'], ctx['sku'], ctx['sku'], ctx['marketplace_id'], ctx['seller_id'],
+                 ctx['credential_group_id'], ctx['region']))
             row = cursor.fetchone()
             if not row:
-                snapshot['cache_warning'] = '本地尚无此Listing缓存；实时价格已读取，未创建其他商品数据'
+                snapshot['cache_warning'] = '本地未找到当前店铺和站点的有效刊登，价格未写回 ERP，请刷新列表核对。'
                 return
             attributes = json.loads(row['attributes_json'] or '{}')
             attributes['purchasable_offer'] = offers
-            cursor.execute('UPDATE amazon_listings SET attributes_json=%s WHERE shop_id=%s AND sku=%s AND marketplace_id=%s',
-                           (json.dumps(attributes, ensure_ascii=False), ctx['shop_id'], ctx['sku'], ctx['marketplace_id']))
+            cursor.execute('UPDATE amazon_listings SET attributes_json=%s WHERE id=%s',
+                           (json.dumps(attributes, ensure_ascii=False), row['id']))
             # 现有缓存金额列为2位小数，三位币种不截断写入；完整精度仍保留在原始属性。
             if snapshot['currency'] in THREE_DIGITS:
                 snapshot['cache_warning'] = '该币种完整精度仅保存在属性缓存，列表两位金额列未更新；以实时面板为准'
             else:
-                cursor.execute('DELETE FROM amazon_listing_offers WHERE shop_id=%s AND sku=%s AND marketplace_id=%s',
-                               (ctx['shop_id'], ctx['sku'], ctx['marketplace_id']))
+                cursor.execute('''DELETE FROM amazon_listing_offers WHERE shop_id=%s AND sku=%s
+                               AND BINARY sku=BINARY %s AND marketplace_id=%s''',
+                               (ctx['shop_id'], ctx['sku'], ctx['sku'], ctx['marketplace_id']))
                 for offer in offers:
                     if offer.get('marketplace_id') != ctx['marketplace_id']: continue
                     start, end = offer.get('start_at') or {}, offer.get('end_at') or {}
@@ -203,8 +240,12 @@ def preserved(offers, ctx, changed):
     return digest(sorted(canonical(result), key=lambda row: (row.get('marketplace_id', ''), row.get('audience', 'ALL'), row.get('currency', ''))))
 
 
+def _matches_version(snapshot, data):
+    return data.get('version') == snapshot['version'] and data.get('currency') == snapshot['currency']
+
+
 def build_changes(snapshot, data):
-    if data.get('version') != snapshot['version'] or data.get('currency') != snapshot['currency']:
+    if not _matches_version(snapshot, data):
         raise PricingError('Amazon价格配置已变化，请重新读取后确认；本次未提交', 409)
     actions = data.get('actions')
     if not isinstance(actions, dict) or not actions or set(actions)-set(FIELDS):
@@ -229,7 +270,7 @@ def build_changes(snapshot, data):
         schedule = {'value_with_tax': float(amount)}
         if key == 'sale_price':
             start, end = instant(action.get('start_at')), instant(action.get('end_at'))
-            if start >= end or end <= datetime.now(timezone.utc): raise PricingError('促销结束须晚于开始且不能已过期')
+            if start >= end or end <= datetime.now(timezone.utc): raise PricingError('限时售价结束须晚于开始且不能已过期')
             schedule.update(start_at=start.isoformat(), end_at=end.isoformat())
             sale_end = end.isoformat()
         old = snapshot['fields'][key]
@@ -250,7 +291,7 @@ def build_changes(snapshot, data):
         if amount is None: continue
         if low is not None and amount < low: raise PricingError(f'{LABELS[key]}低于最低允许价，请明确调整上下限或价格')
         if high is not None and amount > high: raise PricingError(f'{LABELS[key]}高于最高允许价，请明确调整上下限或价格')
-        if key == 'sale_price' and amount > standard: raise PricingError('有效或未来促销价不能高于普通价，请同时修改或清除促销')
+        if key == 'sale_price' and amount > standard: raise PricingError('有效或未来限时售价不能高于普通价，请同时修改或清除限时售价')
     if not changes: raise PricingError('没有需要提交的价格修改')
     return changes
 
@@ -299,7 +340,20 @@ def accepted_submission(result):
 def submit_pricing(shop_id, sku, data):
     client, ctx = account(shop_id, sku)
     with price_lock(ctx):
-        snapshot, offers, _ = read(client, ctx)
+        try:
+            snapshot, offers, _ = read(client, ctx)
+        except PricingError as exc:
+            exc.details['write_state'] = 'not_submitted'
+            raise
+        except Exception as exc:
+            raise PricingError('未能读取亚马逊最新报价，本次未提交。请稍后重试。', 502,
+                               {'write_state': 'not_submitted'}) from exc
+        if not _matches_version(snapshot, data):
+            # 直接使用锁内的回读结果，禁止按新版本自动重放旧表单。
+            snapshot['source'] = 'live'
+            cache_pricing(ctx, snapshot, offers)
+            raise PricingError('亚马逊价格配置已变化，本次未提交。请核对最新报价后重新编辑。', 409,
+                               {'write_state': 'not_submitted', 'reason': 'price_changed', 'snapshot': snapshot})
         changes = build_changes(snapshot, data)
         proof = {'context': ctx, 'changes': changes, 'preserved': preserved(offers, ctx, changes),
                  'baseline_errors': [digest(row) for row in snapshot['issues'] if row.get('severity') == 'ERROR']}
@@ -353,7 +407,7 @@ def verify_pricing(shop_id, sku, token):
         actual = [row.get('price', {}).get('amount') for row in snapshot['effective_offers']
                   if row.get('offerType') == 'B2C' and row.get('price', {}).get('currency', row.get('price', {}).get('currencyCode')) == snapshot['currency']]
         if expected is not None and len(actual) == 1 and Decimal(str(actual[0])) == Decimal(str(expected)):
-            state, message = 'effective_confirmed', '价格属性及当前实际报价已回读确认；促销和企业价仍按各自配置生效'
+            state, message = 'effective_confirmed', '价格属性及当前实际报价已回读确认；限时售价和企业价仍按各自配置生效'
     result = {'state': state, 'message': message, 'snapshot': snapshot, 'matched_fields': matches,
               'submission_id': proof['submission_id'], 'issues': errors}
     history.confirm(ctx, result, proof.get('history_id'))

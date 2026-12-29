@@ -21,7 +21,11 @@ def fee_quote(cur,shop_id,sku):
     row = cur.fetchone()
     if not row:
         return None
-    account = active_account(cur,shop_id)
+    return scoped_fee(row, active_account(cur,shop_id))
+
+
+def scoped_fee(row, account):
+    # 单笔查询与批量试算共用账户校验，缺少正确范围时不用实收费率。
     if row['currency']!=account.currency or account.currency!='USD':
         return None
     if row['real_scope_id'] and row['real_scope_id']!=account.scope:

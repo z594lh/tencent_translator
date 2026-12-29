@@ -28,19 +28,35 @@ def latest_waybill(cursor, sku, shop_id):
         if not shops:
             return None
         shop_id = shops[0]['shop_id']
-    cursor.execute(f"""
-        SELECT s.shop_id,s.shipment_id,s.shipment_confirmation_id,w.id waybill_id,
+    cursor.execute(_waybill_query(), (sku, shop_id))
+    return cursor.fetchone()
+
+
+def _waybill_query(batch=False):
+    key = 'i.sku,' if batch else ''
+    exact = 'AND BINARY i.sku=BINARY %s' if batch else ''
+    return f"""
+        SELECT {key}s.shop_id,s.shipment_id,s.shipment_confirmation_id,w.id waybill_id,
                w.total_cost_cny,w.total_weight_kg,SUM(i.quantity*b.quantity) packed
         FROM amazon_inbound_box_items i
         JOIN amazon_inbound_boxes b ON b.id=i.box_row_id
         JOIN amazon_inbound_shipments s ON s.shop_id=b.shop_id AND s.shipment_id=b.shipment_id
         JOIN amazon_inbound_plans p ON p.shop_id=s.shop_id AND p.inbound_plan_id=s.inbound_plan_id
         JOIN logistics_waybills w ON w.shipment_id=s.shipment_confirmation_id
-        WHERE i.sku=%s AND s.shop_id=%s AND {VALID} AND {UNAMBIGUOUS}
-        GROUP BY s.shop_id,s.shipment_id,s.shipment_confirmation_id,w.id,w.total_cost_cny,w.total_weight_kg,w.created_at
+        WHERE i.sku=%s {exact} AND s.shop_id=%s AND {VALID} AND {UNAMBIGUOUS}
+        GROUP BY {key}s.shop_id,s.shipment_id,s.shipment_confirmation_id,w.id,w.total_cost_cny,w.total_weight_kg,w.created_at
         ORDER BY w.created_at DESC,s.shipment_confirmation_id ASC,w.id DESC LIMIT 1
-    """, (sku, shop_id))
-    return cursor.fetchone()
+    """
+
+
+def latest_waybills(cursor, shop_id, skus):
+    """批量取得当前页精确 SKU 的最新运单，复用单笔排序和冲突规则。"""
+    if not skus:
+        return {}
+    statement = _waybill_query(batch=True)
+    cursor.execute(' UNION ALL '.join(['(' + statement + ')'] * len(skus)),
+                   [v for sku in skus for v in (sku, sku, shop_id)])
+    return {r['sku']: r for r in cursor.fetchall()}
 
 
 def shipments_for_plan(shop_id, inbound_plan_id):

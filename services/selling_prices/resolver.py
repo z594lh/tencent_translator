@@ -35,6 +35,26 @@ def matches_product(item, sku, asin):
     return bool(item.get('sku') or item.get('asin')) and (not item.get('sku') or item['sku'] == sku) and (not item.get('asin') or item['asin'] == asin)
 
 
+def discounted_amount(price, discount, currency):
+    """共用单项优惠的金额运算。适用条件、资格及叠加顺序由调用方核对。"""
+    if discount.get('type') == 'PERCENTAGE_OFF':
+        percent = number(discount.get('percentOff'))
+        if percent is not None and 0 <= percent <= 100:
+            return money(price * (1 - percent / 100), currency), None
+    elif discount.get('type') == 'AMOUNT_OFF':
+        amount = discount.get('amountOff') or discount.get('amount')
+        if isinstance(amount, dict):
+            if amount.get('currencyCode') != currency:
+                return None, 'promotion_currency_mismatch'
+            amount = amount.get('amount')
+        elif discount.get('currencyCode') != currency:
+            return None, 'promotion_currency_mismatch'
+        amount = number(amount)
+        if amount is not None and amount >= 0:
+            return price - amount, None
+    return None, 'unsupported_promotion_benefit'
+
+
 def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL', snapshot_id=None,
           retrospective=False):
     """只估算能确定的报价/活动；券领取、买赠、未知资格及叠加不猜测。"""
@@ -124,18 +144,9 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
             fixed=benefit.get('price') or {}
             if fixed.get('currencyCode')==currency:value=number(fixed.get('amount'))
         elif benefit.get('type')=='DISCOUNTED_PRICE':
-            discount=benefit.get('discount') or {}
-            if discount.get('type')=='PERCENTAGE_OFF':
-                percent=number(discount.get('percentOff'))
-                if percent is not None and 0<=percent<=100:value=money(price*(1-percent/100),currency)
-            elif discount.get('type')=='AMOUNT_OFF':
-                amount=discount.get('amountOff') or discount.get('amount')
-                if isinstance(amount,dict):
-                    if amount.get('currencyCode')!=currency:return unavailable('promotion_currency_mismatch')
-                    amount=amount.get('amount')
-                elif discount.get('currencyCode')!=currency:return unavailable('promotion_currency_mismatch')
-                amount=number(amount)
-                if amount is not None and amount>=0:value=price-amount
+            value, error = discounted_amount(price, benefit.get('discount') or {}, currency)
+            if error:
+                return unavailable(error)
         if value is None or not 0<=value<=price:return unavailable('unsupported_promotion_benefit')
         candidates.append((promotion['promotionId'],value))
     if len(candidates)>1:return unavailable('promotion_stacking_unconfirmed')

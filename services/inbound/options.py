@@ -12,6 +12,15 @@ def option_amazon_warehouses(query_args):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
+                if shop_id == 'all':
+                    cursor.execute("""
+                        SELECT DISTINCT s.destination_warehouse_id warehouse_id
+                        FROM amazon_inbound_shipments s
+                        JOIN amazon_inbound_plans p USING(shop_id,inbound_plan_id)
+                        JOIN amazon_shops a ON a.id=s.shop_id AND a.status=1 AND BINARY a.marketplace_id=p.marketplace_id
+                        WHERE s.destination_warehouse_id<>'' ORDER BY warehouse_id
+                    """)
+                    return {"status": "success", "data": cursor.fetchall()}
                 cursor.execute("""
                     SELECT warehouse_id FROM fba_warehouses
                     WHERE shop_id = %s ORDER BY sync_time DESC

@@ -86,7 +86,7 @@ def duplicate(actor_id, request_id, task_id):
     return row
 
 
-def submit(task, actor, request_id, server_id, uid):
+def submit(task, actor, request_id, server_id, uid, *, listing_scope=None):
     now = datetime.utcnow()
     with transaction() as cursor:
         runtime = _runtime(cursor, True)
@@ -114,6 +114,10 @@ def submit(task, actor, request_id, server_id, uid):
             (uuid.uuid4().hex, task.id, task.group, actor['id'], (actor.get('nickname') or actor.get('username') or str(actor['id']))[:80],
              request_id, '请求已接收，等待执行服务启动；30秒内未启动将失效', runtime['worker_instance'], server_id, now))
         run_id = cursor.lastrowid
+        if listing_scope is not None:
+            if task.id != 'listing':
+                raise TaskError('任务范围错误')
+            cursor.execute('UPDATE cron_task_runs SET listing_scope=%s WHERE id=%s', (listing_scope, run_id))
         cursor.execute('UPDATE cron_task_slots SET active_run_id=%s WHERE group_key=%s', (run_id, task.group))
         cursor.execute('SELECT * FROM cron_task_runs WHERE id=%s', (run_id,))
         return cursor.fetchone()

@@ -14,25 +14,25 @@ def page(cur, source, fields, where, args, order, filters):
     return dict(list=cur.fetchall(), total=total, page=number, page_size=size)
 
 
-def attach_skus(cur, shop, rows, plans=False):
+def attach_skus(cur, rows, plans=False):
     if not rows:
         return
     key = 'inbound_plan_id' if plans else 'shipment_id'
     view = 'v_inbound_plan_skus' if plans else 'v_inbound_shipment_skus'
-    slots = ','.join(['%s'] * len(rows))
-    cur.execute(f"SELECT * FROM {view} WHERE shop_id=%s AND {key} IN ({slots}) ORDER BY sku",
-                [shop, *(r[key] for r in rows)])
+    # 不同店铺可能有同号计划或货件，查询与挂接都按组合键隔离。
+    pairs = tuple((r['shop_id'], r[key]) for r in rows)
+    cur.execute(f"SELECT * FROM {view} WHERE (shop_id,{key}) IN %s ORDER BY sku", (pairs,))
     grouped = defaultdict(list)
     for item in cur.fetchall():
-        grouped[item[key]].append(item)
+        grouped[item["shop_id"], item[key]].append(item)
     for row in rows:
-        row['skus'] = grouped[row[key]]
+        row['skus'] = grouped[row["shop_id"], row[key]]
 
 
 def search(cur, shop, filters, mode):
     plans = mode == 'plans'
     records = mode == 'skus'
-    where, args = ['t.shop_id=%s'], [shop]
+    where, args = (['t.shop_id=%s'], [shop]) if shop is not None else (['a.status=1'], [])
     if plans:
         source = 'amazon_inbound_plans t'
         fields = """t.*,(SELECT COUNT(*) FROM amazon_inbound_shipments s
@@ -53,6 +53,14 @@ def search(cur, shop, filters, mode):
             if value:
                 where.append(f'LOCATE(LOWER(%s),LOWER(t.{key}))>0')
                 args.append(value)
+    if shop is None:
+        if not plans:
+            source += ' JOIN amazon_inbound_plans p ON p.shop_id=t.shop_id AND p.inbound_plan_id=t.inbound_plan_id'
+            fields += ',p.marketplace_id'
+        plan = 't' if plans else 'p'
+        source += f' JOIN amazon_shops a ON a.id=t.shop_id AND BINARY a.marketplace_id={plan}.marketplace_id'
+        fields += ',a.shop_name'
+        order += ',t.shop_id'
     if filters.get('status'):
         where.append('t.status=%s' if plans else 't.shipment_status=%s')
         args.append(filters['status'])
@@ -75,24 +83,27 @@ def search(cur, shop, filters, mode):
         args.extend([word] * len(parts))
     result = page(cur, source, fields, where, args, order, filters)
     if not records:
-        attach_skus(cur, shop, result['list'], plans)
+        attach_skus(cur, result['list'], plans)
     return result
 
 
 def detail(cur, shop, key, plan=False):
     if plan:
-        cur.execute('SELECT * FROM amazon_inbound_plans WHERE shop_id=%s AND inbound_plan_id=%s', (shop, key))
+        cur.execute("""SELECT p.*,a.shop_name FROM amazon_inbound_plans p LEFT JOIN amazon_shops a
+                       ON a.id=p.shop_id WHERE p.shop_id=%s AND p.inbound_plan_id=%s""", (shop, key))
     else:
         cur.execute('SELECT * FROM amazon_inbound_shipments WHERE shop_id=%s AND shipment_id=%s', (shop, key))
     row = cur.fetchone()
     if not row:
         raise ValueError('店铺下未找到该记录')
-    attach_skus(cur, shop, [row], plan)
+    attach_skus(cur, [row], plan)
     if plan:
         cur.execute("""SELECT * FROM v_inbound_shipment_summary WHERE shop_id=%s AND inbound_plan_id=%s
                        ORDER BY destination_warehouse_id,shipment_id""", (shop, key))
         row['shipments'] = cur.fetchall()
-        attach_skus(cur, shop, row['shipments'])
+        for shipment in row['shipments']:
+            shipment.update(shop_name=row['shop_name'], marketplace_id=row['marketplace_id'])
+        attach_skus(cur, row['shipments'])
     return row
 
 

@@ -45,7 +45,8 @@ def _shop(params):
 @permission_required('amazon_inbound_plans:page')
 def read_inbound(mode, key=None):
     try:
-        shop = _shop(request.args)
+        combined = mode in ('plans','shipments','skus') and request.args.get('shop_id') == 'all'
+        shop = None if combined else _shop(request.args)
         with closing(get_db_connection()) as conn, conn.cursor() as cur:
             if key:
                 data = queries.detail(cur, shop, key, mode == 'plan')

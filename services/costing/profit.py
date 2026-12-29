@@ -131,7 +131,7 @@ def get_billable_weight(weight_kg, dimensions_cm_str) -> Decimal:
     return actual_weight
 
 
-def get_exchange_rate(cursor, from_currency: str = "CNY", to_currency: str = "USD") -> Decimal:
+def get_exchange_rate(cursor, from_currency: str = "CNY", to_currency: str = "USD", *, fallback=_DEFAULT_EXCHANGE_RATE) -> Decimal:
     """从 exchange_rates 表读取最新汇率，失败返回默认汇率"""
     try:
         cursor.execute(
@@ -147,7 +147,7 @@ def get_exchange_rate(cursor, from_currency: str = "CNY", to_currency: str = "US
             return Decimal(str(row["rate"]))
     except Exception:
         pass
-    return _DEFAULT_EXCHANGE_RATE
+    return fallback
 
 
 def get_commission_rate(cursor, seller_sku: str, shop_id: int = None) -> Tuple[Decimal, str]:
@@ -327,6 +327,11 @@ def get_unit_costs_with_api(cursor, seller_sku: str, exchange_rate: Decimal,
 def get_headway_allocation(cursor, seller_sku: str, shop_id=None) -> Tuple[Decimal, Decimal, dict]:
     """返回单件头程人民币、SKU 单件重量和实际参与计算的运单依据。"""
     waybill = latest_waybill(cursor, seller_sku, shop_id)
+    return allocate_headway(cursor, waybill, seller_sku)
+
+
+def allocate_headway(cursor, waybill, seller_sku, product=None):
+    """已批量读取商品和运单时，使用相同的头程分摊规则。"""
     if not waybill:
         return Decimal("0"), Decimal("0"), {"note": "未找到有效货件及对应运单", "shipment_id": None}
     shipment_id = waybill["shipment_confirmation_id"]
@@ -353,12 +358,10 @@ def get_headway_allocation(cursor, seller_sku: str, shop_id=None) -> Tuple[Decim
     if total_weight_kg <= 0:
         return Decimal("0"), Decimal("0"), {"note": "货件总重量为0", "shipment_id": shipment_id}
 
-    # SKU 单件重量
-    cursor.execute(
-        "SELECT weight_kg FROM products WHERE seller_sku = %s LIMIT 1",
-        (seller_sku,),
-    )
-    prod = cursor.fetchone()
+    prod = product
+    if prod is None:
+        cursor.execute("SELECT weight_kg FROM products WHERE seller_sku = %s LIMIT 1", (seller_sku,))
+        prod = cursor.fetchone()
     if not prod or prod.get("weight_kg") is None:
         return (
             Decimal("0"),
@@ -551,9 +554,10 @@ def calculate_suggested_price(
     ad_rate: Decimal,
     refund_rate: Decimal,
     target_profit_rate: Decimal,
+    *, price_rounding=ROUND_HALF_UP,
 ) -> dict:
     """
-    售价反推公式（pricing.py 专用）。
+    售价反推公式，计算售价与 Listing 保本价共用。
 
     公式：
       suggested_price = fixed_cost / (1 - commission_rate - ad_rate - refund_rate - target_profit_rate)
@@ -587,7 +591,7 @@ def calculate_suggested_price(
     actual_profit_rate = profit_amount / suggested_price if suggested_price > 0 else Decimal("0")
 
     return {
-        "suggested_price": suggested_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
+        "suggested_price": suggested_price.quantize(Decimal("0.01"), rounding=price_rounding),
         "commission": commission.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         "ad_cost": ad_cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
         "refund_cost": refund_cost.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),

@@ -5,7 +5,7 @@ Amazon Listing 模块（多店铺支持版）
 
 上架/修改时图片 URL 通过阿里云 OSS 上传服务获取
 
-注意：所有接口必须传入 shop_id，不传直接返回 400
+工作台列表允许 shop_id=all，操作接口仍要求具体店铺。
 """
 
 from flask import Blueprint, request, jsonify
@@ -24,7 +24,8 @@ from services.listings import history as listing_history
 from services.listings import media
 from services.listings import catalog
 from services.listings import management
-from services.listings import refresh
+from services.listings import refresh, jobs
+from services.cron_tasks.repository import TaskError
 from services.listings import queries as listings_queries
 
 amazon_listing_bp = Blueprint('amazon_listing', __name__, url_prefix='/api')
@@ -196,7 +197,8 @@ def _pricing_response(function, *args):
 @login_required
 @permission_required('amazon_listings:edit')
 def get_listing_pricing(sku):
-    return _pricing_response(lambda: pricing.get_pricing(_require_shop_id(request.args), sku))
+    return _pricing_response(lambda: pricing.get_pricing(
+        _require_shop_id(request.args), sku, refresh=request.args.get('refresh') == '1'))
 
 
 @amazon_listing_bp.route('/amazon/listings/<sku>/pricing', methods=['POST'])
@@ -267,7 +269,11 @@ def upload_listing_image():
 @login_required
 @permission_required('amazon_listings:page')
 def get_listings():
-    return listings_queries.get_listings(request.args)
+    from services.permissions.catalog import get_user_permission_codes
+    actor = request.current_user['id']
+    can_price = (request.args.get('workspace') == '1' and request.args.get('suggest') != '1'
+                 and 'pricing:calculate' in get_user_permission_codes(actor))
+    return listings_queries.get_listings(request.args, actor, can_price=can_price)
 
 
 @amazon_listing_bp.route('/amazon/listings/<sku>', methods=['GET'])
@@ -284,10 +290,37 @@ def get_listing_bsr_trend(sku):
     return listings_queries.get_listing_bsr_trend(request.args, sku)
 
 
+@amazon_listing_bp.post('/amazon/sync/listings/jobs')
+@login_required
+@permission_required('amazon_listings:page')
+@permission_required('amazon_listings:sync')
+def start_listing_job():
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict) or set(body) != {'shop_id', 'request_id'}:
+        return jsonify(status='error', message='单店同步参数无效'), 400
+    try:
+        data = jobs.start(_require_shop_id_from_body(body), request.current_user, body['request_id'])
+        return jsonify(status='success', data=data)
+    except (TaskError, ValueError) as exc:
+        return jsonify(status='error', message=str(exc)), getattr(exc, 'status', 400)
+
+
+@amazon_listing_bp.get('/amazon/sync/listings/jobs/<int:run_id>')
+@login_required
+@permission_required('amazon_listings:page')
+@permission_required('amazon_listings:sync')
+def listing_job_status(run_id):
+    try:
+        data = jobs.status(run_id, request.current_user, _require_shop_id(request.args))
+        return jsonify(status='success', data=data)
+    except (TaskError, ValueError) as exc:
+        return jsonify(status='error', message=str(exc)), getattr(exc, 'status', 400)
+
+
 @amazon_listing_bp.route('/amazon/sync/listings', methods=['POST'])
 @login_required
 @permission_required('amazon_listings:sync')
-@resource_guard('listing')
+@resource_guard('task_listing')
 def sync_listings():
     return refresh.sync_listings(request.get_json)
 
@@ -295,7 +328,7 @@ def sync_listings():
 @amazon_listing_bp.route('/amazon/listings/<sku>/sync', methods=['POST'])
 @login_required
 @permission_required('amazon_listings:sync')
-@resource_guard('listing')
+@resource_guard('task_listing')
 def sync_single_listing(sku):
     return refresh.sync_single_listing(request.get_json, sku)
 

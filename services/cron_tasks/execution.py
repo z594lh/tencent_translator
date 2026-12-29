@@ -75,7 +75,12 @@ def _validate_manual(row, instance):
         cursor.execute('SELECT status FROM users WHERE id=%s', (row['actor_id'],))
         actor = cursor.fetchone()
     codes = get_user_permission_codes(row['actor_id'])
-    if not actor or actor['status'] != 1 or not {'tasks:page', 'tasks:execute'}.issubset(codes):
+    required = {'tasks:page', 'tasks:execute'}
+    if row.get('listing_scope') is not None:
+        if task.id != 'listing':
+            raise repo.TaskError('任务范围错误')
+        required = {'amazon_listings:page', 'amazon_listings:sync'}
+    if not actor or actor['status'] != 1 or not required.issubset(codes):
         raise repo.TaskError('操作人权限已变化，当前请求不执行', 403)
     if row['worker_instance'] != instance or row['group_key'] != task.group:
         raise repo.TaskError('请求所属执行服务或任务锁已变化')
@@ -116,8 +121,11 @@ def execute(task_id=None, run_id=None, instance=None):
         run_id = row['id']
         print(f'[{task.id}] 开始执行，记录#{run_id}', flush=True)
         log = SafeLog(row['run_key'])
-        log.write(f"任务：{task.title}\n范围：{task.scope}\n提示：退出码不代表全部业务成功，请核对同步结果。\n")
+        scope_label = 'Listing 页面所选单店' if row.get('listing_scope') is not None else task.scope
+        log.write(f"任务：{task.title}\n范围：{scope_label}\n提示：退出码不代表全部业务成功，请核对同步结果。\n")
         argv = [sys.executable, '-u', str(catalog.ROOT / 'scripts' / 'cron' / (task.script + '.py')), *task.args]
+        if task.id == 'listing' and row.get('listing_scope') is not None:
+            argv.extend(['--listing-run', str(int(run_id))])
         # 不使用Shell，不继承worker单实例锁；资源锁必须由实际脚本继承。
         child = subprocess.Popen(argv, cwd=str(catalog.ROOT), stdin=subprocess.DEVNULL,
                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, shell=False,

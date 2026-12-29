@@ -25,7 +25,8 @@ def get_bsr_asin_list(query_args):
             sql = """
                 SELECT l.asin, l.sku, l.shop_id, l.marketplace_id, s.region
                 FROM amazon_listings l
-                JOIN amazon_shops s ON s.id = l.shop_id AND s.status = 1
+                JOIN amazon_shops s ON s.id = l.shop_id AND s.status = 1 AND BINARY s.marketplace_id=BINARY l.marketplace_id
+                    AND BINARY s.seller_id=BINARY l.seller_id
                 WHERE l.is_deleted = 0
                   AND l.asin IS NOT NULL AND TRIM(l.asin) != ''
                   -- 有库存
@@ -69,7 +70,9 @@ def get_bsr_asin_list(query_args):
         data = []
         for row in rows:
             asin = row['asin']
-            marketplace_id = row['marketplace_id'] or 'ATVPDKIKX0DER'
+            marketplace_id = row['marketplace_id']
+            if not _get_sales_domain(marketplace_id):
+                continue
             if only_pending and (asin, marketplace_id) in scraped_asins:
                 continue
             data.append({
@@ -144,6 +147,9 @@ def push_bsr_reports(read_json):
                         continue
 
                     marketplace_id = (item.get('marketplace_id') or default_marketplace or 'ATVPDKIKX0DER')
+                    if not _get_sales_domain(marketplace_id):
+                        errors.append({"asin": asin, "error": "未知的排名站点"})
+                        continue
                     bsr_rank = item.get('bsr_rank')
                     if bsr_rank is not None:
                         try:

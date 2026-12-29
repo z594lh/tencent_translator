@@ -22,14 +22,15 @@ def _auto_sync_products(shop_id, skus):
         with conn.cursor() as cursor:
             placeholders = ','.join(['%s'] * len(skus))
             cursor.execute(
-                f"SELECT sku, parentage_level, parent_sku FROM amazon_listings WHERE shop_id = %s AND sku IN ({placeholders})",
-                [shop_id] + list(skus)
+                f"SELECT sku, parentage_level, parent_sku FROM amazon_listings WHERE shop_id = %s AND is_deleted=0 AND marketplace_id=(SELECT marketplace_id COLLATE utf8mb4_unicode_ci FROM amazon_shops WHERE id=%s) AND sku IN ({placeholders})",
+                [shop_id, shop_id] + list(skus)
             )
             rows = cursor.fetchall()
     finally:
         conn.close()
 
     child_by_parent = {}
+    failures = 0
     for row in rows:
         level = (row.get('parentage_level') or '').strip().lower()
         parent_sku = (row.get('parent_sku') or '').strip()
@@ -40,7 +41,7 @@ def _auto_sync_products(shop_id, skus):
             continue
 
         if not parent_sku:
-            child_by_parent.setdefault('__no_parent__', []).append(sku)
+            child_by_parent[(None, sku)] = [sku]
         else:
             child_by_parent.setdefault(parent_sku, []).append(sku)
 
@@ -53,10 +54,12 @@ def _auto_sync_products(shop_id, skus):
 
         try:
             result = _sync_product_from_listing(shop_id, first_sku)
+            failures += int(result.get("status") != "success")
             action = result.get('data', {}).get('action', '?') if result.get('status') == 'success' else 'error'
             print(f"[AutoSync][shop_id={shop_id}] 产品同步 [{first_sku}]: {action}")
             decl_info = result.get('decl_info') if result.get('status') == 'success' else None
         except Exception as e:
+            failures += 1
             print(f"[AutoSync][shop_id={shop_id}] 产品同步异常 [{first_sku}]: {e}")
             decl_info = None
 
@@ -65,15 +68,24 @@ def _auto_sync_products(shop_id, skus):
                 result = _sync_product_from_listing(shop_id, sku, decl_info=decl_info)
                 if not decl_info and result.get('status') == 'success':
                     decl_info = result.get('decl_info')
+                failures += int(result.get("status") != "success")
                 action = result.get('data', {}).get('action', '?') if result.get('status') == 'success' else 'error'
                 print(f"[AutoSync][shop_id={shop_id}] 产品同步 [{sku}]: {action}")
             except Exception as e:
+                failures += 1
                 print(f"[AutoSync][shop_id={shop_id}] 产品同步异常 [{sku}]: {e}")
 
     print(f"[AutoSync][shop_id={shop_id}] 异步产品同步完成")
+    return failures
 
 
-def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_async=True):
+def required_data(included):
+    if included is not None and (not isinstance(included, list) or not all(isinstance(k, str) for k in included)):
+        raise ValueError('请求字段格式错误')
+    return list(dict.fromkeys(['summaries', 'attributes', 'issues', *(included or [])]))
+
+
+def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_async=True, progress=None, expected_scope=None):
     """
     同步 Listing 数据到数据库（自动处理分页）
     sync_products_async=True: 后台线程异步同步产品表（适合前端接口，秒返）
@@ -82,6 +94,12 @@ def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_asyn
     client = get_sp_api_client(shop_id=shop_id)
     seller_id = client.seller_id or ''
     marketplace_id = client.marketplace_id
+
+    included_data = required_data(included_data)
+    binding = (client.credential_group_id, client.region)
+    if expected_scope and (marketplace_id, seller_id, *binding) != tuple(
+            expected_scope[k] for k in ('marketplace_id', 'seller_id', 'credential_group_id', 'region')):
+        raise ValueError('任务创建后店铺授权发生变化')
 
     all_items = []
     next_token = None
@@ -111,6 +129,8 @@ def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_asyn
                 expected = payload.get('numberOfResults')
             all_items.extend(items)
             total_fetched += len(items)
+            if progress:
+                progress(page, total_fetched, expected)
             next_token = (payload.get('nextToken') or payload.get('pagination', {}).get('nextToken')
                           or result.get('nextToken') or result.get('pagination', {}).get('nextToken'))
             if not next_token:
@@ -123,37 +143,17 @@ def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_asyn
 
             time.sleep(0.5)
 
-        synced_count, error, new_skus = sync_listings_to_db(shop_id, marketplace_id, seller_id, all_items)
+        if not all_items:
+            raise ValueError("平台返回空列表，保留原数据，请核实店铺")
+        if expected is not None and len(all_items) != int(expected):
+            raise ValueError("分页总数不一致，保留原数据")
+        # 无总数时仍刷新有效刊登，但不据此判定旧 SKU 已删除。
+        full = {} if expected is not None else None
+        synced_count, error, new_skus = sync_listings_to_db(
+            shop_id, marketplace_id, seller_id, all_items, full=full, binding=binding)
+        deleted_count = full.get('deleted', 0) if full is not None and not error else 0
 
-        deleted_count = 0
-        if not error:
-            amazon_skus = set()
-            for item in all_items:
-                sku = item.get('sku', '')
-                if sku:
-                    amazon_skus.add(sku)
-
-            if amazon_skus:
-                conn = get_db_connection()
-                try:
-                    with conn.cursor() as cursor:
-                        placeholders = ','.join(['%s'] * len(amazon_skus))
-                        cursor.execute(
-                            f"UPDATE amazon_listings SET is_deleted = 1 WHERE shop_id = %s AND marketplace_id = %s AND sku NOT IN ({placeholders})",
-                            [shop_id, marketplace_id] + list(amazon_skus)
-                        )
-                        deleted_count = cursor.rowcount
-                    conn.commit()
-                except Exception as e:
-                    conn.rollback()
-                    deleted_count = 0
-                    error = f"已同步商品，但标记已删除 Listing 失败: {e}"
-                finally:
-                    conn.close()
-
-            if deleted_count:
-                print(f"[Listing Sync][shop_id={shop_id}] 标记 {deleted_count} 条 Amazon 已删除的 Listing")
-
+        product_failures = 0
         if new_skus and not error:
             if sync_products_async:
                 print(f"[Listing Sync][shop_id={shop_id}] 检测到 {len(new_skus)} 个新增 Listing，后台异步同步到产品表...")
@@ -164,10 +164,14 @@ def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_asyn
                 ).start()
             else:
                 print(f"[Listing Sync][shop_id={shop_id}] 检测到 {len(new_skus)} 个新增 Listing，同步到产品表...")
-                _auto_sync_products(shop_id, new_skus)
+                try:
+                    product_failures = _auto_sync_products(shop_id, new_skus) or 0
+                except Exception:
+                    product_failures = len(new_skus)
 
         return {
             "synced_count": synced_count,
+            "product_failures": product_failures,
             "total_fetched": total_fetched,
             "new_listings": len(new_skus),
             "deleted_listings": deleted_count,

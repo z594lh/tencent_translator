@@ -18,6 +18,7 @@ def run():
         print(f"[{_now_str()}] [Cron] 没有启用的店铺，跳过 Listing 同步")
         return
 
+    failures = 0
     for shop in shops:
         shop_name = shop.get('shop_name', f"shop_{shop['id']}")
         shop_id = shop['id']
@@ -29,11 +30,24 @@ def run():
                 page_size=20,
                 sync_products_async=False
             )
+            failures += int(bool(result.get('error') or result.get('product_failures')))
             err_msg = f", error={result['error']}" if result.get('error') else ''
-            print(f"[{_now_str()}] [Cron] 店铺[{shop_name}] Listing 同步完成: synced={result.get('synced_count', 0)}, fetched={result.get('total_fetched', 0)}{err_msg}")
+            print(f"[{_now_str()}] [Cron] 店铺[{shop_name}] Listing 同步完成: synced={result.get('synced_count', 0)}, fetched={result.get('total_fetched', 0)}, product_failures={result.get('product_failures', 0)}{err_msg}")
         except Exception as e:
+            failures += 1
             print(f"[{_now_str()}] [Cron] 店铺[{shop_name}] Listing 同步异常: {e}")
+
+    if failures:
+        raise RuntimeError(f'{failures} 家店铺同步失败，请检查日志')
 
 
 if __name__ == '__main__':
-    run()
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--listing-run', type=int)
+    args = parser.parse_args()
+    if args.listing_run is None:
+        run()
+    else:
+        from services.listings.jobs import execute
+        execute(args.listing_run)
