@@ -131,6 +131,8 @@ def quote(payload, *, sku, asin, at, quantity=1, currency='USD', audience='ALL',
         evidence['promotion_candidates'][-1].update(benefit=matched[0].get('benefit'), budget=matched[0].get('budget'))
         issues = (promotion.get('issues') or []) + ((selection.get('selectionDetails') or {}).get('issues') or [])
         if any(x.get('severity') == 'ERROR' for x in issues):
+            if any(x.get('severity') == 'ERROR' and x.get('code') == 'PRICE_THRESHOLD_NOT_MET' for x in issues):
+                evidence['promotion_issue'] = 'PRICE_THRESHOLD_NOT_MET'
             return unavailable('promotion_validation_issues')
         # 未知Prime/品牌人群等资格不能套到所有买家；订单已成交分支不受此限制。
         if promotion.get('customerSegments') or promotion.get('customerSegment') or promotion.get('purchaseRequirements'):

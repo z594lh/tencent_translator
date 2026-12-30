@@ -8,6 +8,19 @@ from .client import InboundAPI
 from .repository import header, replace_snapshot, utc
 
 
+class InboundBusy(ValueError):
+    """其他同步仍在更新同店快照，不能并发覆盖。"""
+
+
+def _acquire(cur, shop, wait_seconds):
+    cur.execute('SELECT GET_LOCK(%s,%s) acquired', (f'inbound:{shop}', wait_seconds))
+    acquired = cur.fetchone()['acquired']
+    if acquired == 0:
+        raise InboundBusy('该店铺正在同步，请稍后刷新')
+    if acquired != 1:
+        raise RuntimeError('入库同步锁不可用')
+
+
 def pending(cur, shop, plans, deep):
     cur.execute("""
         SELECT p.inbound_plan_id,p.last_updated_at,p.sync_time,p.sync_error,p.status,
@@ -60,21 +73,19 @@ def discover(client, shop, skus, listing_handlers):
     return len(missing) - len(added)
 
 
-def sync(shop, listing_handlers, plan_id=None, deep=False, limit=None):
+def sync(shop, listing_handlers, plan_id=None, deep=False, limit=None, *, wait_seconds=0):
     config = get_shop_by_id(shop)
     if not config or not all(config[k] for k in ('marketplace_id', 'region', 'seller_id', 'credential_group_id')):
         raise ValueError('请检查店铺、站点及授权配置')
     client = get_sp_api_client(shop)
     market = config['marketplace_id']
     if (client.marketplace_id != market or client.region != config['region'].lower()
-            or client.seller_id != config['seller_id']):
+            or client.seller_id != config['seller_id'] or client.credential_group_id != config['credential_group_id']):
         raise ValueError('店铺与授权信息不匹配')
     api = InboundAPI(client)
     errors, skus = [], set()
     with closing(get_db_connection()) as conn, conn.cursor() as cur:
-        cur.execute('SELECT GET_LOCK(%s,0) acquired', (f'inbound:{shop}',))
-        if not cur.fetchone()['acquired']:
-            raise ValueError('该店铺正在同步，请稍后刷新')
+        _acquire(cur, shop, wait_seconds)
         plans = {} if plan_id else api.plans()
         todo = [plan_id] if plan_id else pending(cur, shop, plans, deep)
         conn.commit()

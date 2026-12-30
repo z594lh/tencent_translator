@@ -345,6 +345,8 @@ def day_data(shop_id, day, *, connection=None):
                 fallback_evidence = {'quote_gap_reasons': failure['reason_codes'].copy(),
                                      'failed_snapshot_id': row['id'] if error == 'price_sync_failed' else None,
                                      'sync_error_code': row.get('error_code') if row else None}
+                if failure['evidence'].get('promotion_issue'):
+                    fallback_evidence['promotion_issue'] = failure['evidence']['promotion_issue']
                 if available:
                     repo.load_payload(available)
                     quoted = _catalog_quote(line, qty, at, available['payload'],

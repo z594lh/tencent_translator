@@ -51,6 +51,57 @@ def enqueue_events(c,ctx,ids):
         return 0
 
 
+def identity(ctx):
+    return (ctx['region'], str(ctx['profile_id']), ctx['shop_id'],
+            ctx['credential_group_id'], ctx['marketplace_id'])
+
+
+ACCOUNT = 'region=%s AND profile_id=%s AND shop_id=%s AND credential_group_id=%s AND marketplace_id=%s'
+
+
+def _daily(c, ctx, meta, clock, day):
+    """登记与完成分开。积压时最多等三天，避免长时间漏登记近期变动。"""
+    if meta.get('daily_day') == day:
+        return
+    previous = meta.get('daily_batch')
+    if previous and clock - meta.get('daily_enqueued_ms',0) < 3*DAY:
+        c.execute(f"""SELECT 1 FROM amazon_ads_history_jobs WHERE batch_key=%s
+            AND status IN ('queued','retry') AND {ACCOUNT} LIMIT 1""", (previous, *identity(ctx)))
+        if c.fetchone():
+            return
+    registered = meta.get('daily_enqueued_ms')
+    if registered is None:
+        # 旧队列可能还有数十个未完成批次。只继承已持久化的登记上界，保留旧任务及其缺口。
+        c.execute(f"""SELECT MAX(to_ms) hi FROM amazon_ads_history_jobs WHERE {ACCOUNT}
+            AND lane='daily' AND entity_type='CATALOG' AND status IN ('queued','retry','completed','partial')""",
+            identity(ctx))
+        registered = c.fetchone()['hi'] or meta.get('daily_through_ms') or 0
+    if registered >= clock:
+        return
+    lo = clock - 3*DAY + 1
+    if registered:
+        lo = min(lo, registered - 3600000 + 1)
+    batch = repo.digest([*identity(ctx), 'daily', day])
+    # 正常仍回扫三天。停机或积压时按首次采集相同的七天上限切片。
+    insert(c,ctx,'daily','CATALOG',max(0,lo),clock,batch,work={'chunk_ms':7*DAY})
+    meta.update(daily_day=day, daily_batch=batch, daily_enqueued_ms=clock)
+
+
+def _resume_throttled(c, ctx):
+    """旧逻辑因 429 耗尽次数的只读补查。保留页码、平台回执和其他失败记录。"""
+    c.execute(f"""SELECT id,work_json,attempts FROM amazon_ads_history_jobs WHERE {ACCOUNT}
+        AND status='failed' AND error_message='Amazon历史限流，已保留页码等待重试'
+        ORDER BY id LIMIT 50 FOR UPDATE""", identity(ctx))
+    for row in c.fetchall():
+        work = repo.loads(row['work_json'])
+        if (work.get('last_error') or {}).get('status') != 429:
+            continue
+        work['attempts_before_throttle_resume'] = row['attempts']
+        c.execute("""UPDATE amazon_ads_history_jobs SET status='retry',attempts=0,
+            work_json=%s,error_message='历史限流后等待只读补查' WHERE id=%s""",
+            (repo.dumps(work), row['id']))
+
+
 def prepare(c,ctx,clock):
     """账号首次幂等转换旧断点，并从真实未关联审计补齐队列；不会调用任何外部接口。"""
     c.execute('SELECT id FROM amazon_ads_history_jobs LIMIT 0')
@@ -83,11 +134,8 @@ def prepare(c,ctx,clock):
         batch=repo.digest([ctx['region'],ctx['profile_id'],'initial',clock])
         insert(c,ctx,'initial','CATALOG',clock-90*DAY+60000,clock,batch,work={'chunk_ms':7*DAY})
         meta['initial_seeded']=True
-    if meta.get('daily_day')!=day:
-        batch=repo.digest([ctx['region'],ctx['profile_id'],'daily',day])
-        lo=min(clock-3*DAY,meta.get('daily_through_ms',0)-3600000) if meta.get('daily_through_ms') else clock-3*DAY
-        insert(c,ctx,'daily','CATALOG',max(0,lo),clock,batch,work={'chunk_ms':3*DAY})
-        meta['daily_day']=day
+    _daily(c,ctx,meta,clock,day)
+    _resume_throttled(c,ctx)
     c.execute('UPDATE amazon_ads_history_sync SET work_json=%s WHERE id=%s',(repo.dumps(meta),root['id']))
     return root,meta,seeded
 
@@ -99,10 +147,10 @@ def request_scope(ctx):
     with repo.transaction() as c:
         state=repo.ensure_state(c,ctx);repo.mark_dirty(c,ctx)
         where=' AND campaign_id=%s' if ctx['scope']!='shop' else ''
-        args=[ctx['region'],ctx['profile_id']]
+        args=list(identity(ctx))
         if where:args.append(str(ctx['campaign_id']))
         if ctx['scope']=='group':where+=' AND ad_group_id=%s';args.append(str(ctx['ad_group_id']))
-        c.execute("SELECT * FROM amazon_ads_history_jobs WHERE region=%s AND profile_id=%s AND status IN ('failed','unmatched')"+where+' ORDER BY id LIMIT 100 FOR UPDATE',args)
+        c.execute(f"SELECT * FROM amazon_ads_history_jobs WHERE {ACCOUNT} AND status IN ('failed','unmatched')"+where+' ORDER BY id LIMIT 100 FOR UPDATE',args)
         for old in c.fetchall():
             work=repo.loads(old['work_json']);work['manual_retry_count']=work.get('manual_retry_count',0)+1
             work['previous_failure']={'at_ms':clock,'attempts':old['attempts'],'error':old['error_message']}
@@ -113,10 +161,10 @@ def request_scope(ctx):
             batch=repo.digest(['manual',ctx['region'],ctx['profile_id'],ctx['scope'],state['scope_id'],clock//120000])
             for kind in event_types(ctx):
                 ids=[ctx['campaign_id']] if kind=='CAMPAIGN' else [ctx['ad_group_id']] if kind=='AD_GROUP' and ctx['scope']=='group' else []
-                c.execute('''SELECT id FROM amazon_ads_history_jobs WHERE region=%s AND profile_id=%s
+                c.execute(f'''SELECT id FROM amazon_ads_history_jobs WHERE {ACCOUNT}
                     AND lane='manual' AND campaign_id=%s AND ad_group_id<=>%s AND entity_type=%s
                     AND status IN ('queued','retry') LIMIT 1''',
-                    (ctx['region'],ctx['profile_id'],str(ctx['campaign_id']),ctx.get('ad_group_id'),kind))
+                    (*identity(ctx),str(ctx['campaign_id']),ctx.get('ad_group_id'),kind))
                 if not c.fetchone():
                     insert(c,ctx,'manual',kind,clock-3*DAY,clock,batch,campaign=ctx['campaign_id'],group=ctx.get('ad_group_id'),work={'entity_ids':ids},key=[batch,kind])
     return {'status':'pending','saved':0,'reconciled':0,'message':'已加入历史补采队列，由计划任务只读查询；不会再次修改广告'}
@@ -144,4 +192,4 @@ def projection(c,ctx,clock):
     return {'ready':True,'lanes':lanes,'schema':meta.get('schema'),'daily_through_ms':meta.get('daily_through_ms'),
             'recent_error':recent_error,
             'initial_inherited_ms':meta.get('initial_inherited_ms'),'initial_completed_ms':meta.get('initial_completed_ms'),'cooldown_until_ms':root.get('next_retry_ms') if (root.get('next_retry_ms') or 0)>clock else None,
-            'note':'首次回填一次；每日登记近3天及停机缺口；修改按实体和时间窄窗补采。队列检查不等于每次请求Amazon。'}
+            'note':'首次回填一次，日常回扫近3天及停机缺口。积压时合并登记，限流时保留断点。广告修改按实体和时间单独补查。'}

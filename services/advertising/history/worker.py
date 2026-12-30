@@ -4,6 +4,7 @@ from email.utils import parsedate_to_datetime
 import requests
 from services.advertising.history import repository as repo, jobs
 from services.advertising.history import events as history
+from services.incident_center.business import sync_result
 from services.shops.clients import get_ads_api_client
 from services.shops.repository import get_all_active_shops
 
@@ -29,16 +30,22 @@ def save(c,job,**values):
 def select_job(c,ctx,turn,clock):
     """四请求轮次保底；运维修复可限定已校验活动/组，仍遵守同一账户锁与冷却。"""
     lanes=(('erp','manual'),('daily',),('erp','manual'),('initial',))[turn%MAX_CALLS]
-    base="SELECT * FROM amazon_ads_history_jobs WHERE region=%s AND profile_id=%s AND status IN ('queued','retry') AND next_attempt_ms<=%s"
-    args=[*account_where(ctx),clock]
+    base=f"SELECT id FROM amazon_ads_history_jobs WHERE {jobs.ACCOUNT} AND status IN ('queued','retry') AND next_attempt_ms<=%s"
+    args=[*jobs.identity(ctx),clock]
     if ctx.get('scope') in ('campaign','group'):
         base+=' AND campaign_id=%s';args.append(str(ctx['campaign_id']))
         if ctx['scope']=='group':base+=' AND ad_group_id=%s';args.append(str(ctx['ad_group_id']))
-    order=" ORDER BY to_ms DESC,updated_at,id LIMIT 1 FOR UPDATE"
+    # 账户锁已保证单消费者，排序扫描不应锁住整条积压队列。
+    order=" ORDER BY to_ms DESC,updated_at,id LIMIT 1"
     c.execute(base+' AND lane IN ('+','.join(['%s']*len(lanes))+')'+order,(*args,*lanes))
     job=c.fetchone()
     if not job:
-        c.execute(base+" ORDER BY FIELD(lane,'erp','manual','daily','initial'),to_ms DESC,updated_at,id LIMIT 1 FOR UPDATE",args)
+        c.execute(base+" ORDER BY FIELD(lane,'erp','manual','daily','initial'),to_ms DESC,updated_at,id LIMIT 1",args)
+        job=c.fetchone()
+    if job:
+        c.execute(f"""SELECT * FROM amazon_ads_history_jobs WHERE id=%s AND {jobs.ACCOUNT}
+            AND status IN ('queued','retry') AND next_attempt_ms<=%s FOR UPDATE""",
+            (job['id'], *jobs.identity(ctx), clock))
         job=c.fetchone()
     if job:job['work']=repo.loads(job['work_json'])
     return job
@@ -46,14 +53,21 @@ def select_job(c,ctx,turn,clock):
 
 def merge_changes(c,ctx,job,clock):
     """同活动/组/类型的重叠窄窗最多合并10个实体，保留源事件和被合并任务引用。"""
-    if job['lane']!='erp' or job['page_no'] or job['saved_count']:return
-    c.execute('''SELECT * FROM amazon_ads_history_jobs WHERE region=%s AND profile_id=%s AND lane='erp'
+    if job['lane']!='erp' or job['page_no'] or job['saved_count'] or 'query_to' in job['work']:return
+    c.execute(f'''SELECT id FROM amazon_ads_history_jobs WHERE {jobs.ACCOUNT} AND lane='erp'
         AND campaign_id=%s AND ad_group_id<=>%s AND entity_type=%s AND status IN ('queued','retry')
         AND id<>%s AND page_no=0 AND saved_count=0 AND attempts=%s AND next_attempt_ms<=%s
-        AND from_ms<=%s AND to_ms>=%s ORDER BY id LIMIT 49 FOR UPDATE''',
-        (*account_where(ctx),job['campaign_id'],job['ad_group_id'],job['entity_type'],job['id'],job['attempts'],clock,job['to_ms'],job['from_ms']))
+        AND from_ms<=%s AND to_ms>=%s ORDER BY id LIMIT 49''',
+        (*jobs.identity(ctx),job['campaign_id'],job['ad_group_id'],job['entity_type'],job['id'],job['attempts'],clock,job['to_ms'],job['from_ms']))
+    candidates=tuple(row['id'] for row in c.fetchall())
+    if not candidates:return
+    c.execute("""SELECT * FROM amazon_ads_history_jobs WHERE id IN %s AND status IN ('queued','retry')
+        AND page_no=0 AND saved_count=0 AND attempts=%s AND next_attempt_ms<=%s ORDER BY id FOR UPDATE""",
+        (candidates,job['attempts'],clock))
     for other in c.fetchall():
-        data=repo.loads(other['work_json']);ids=set(job['work'].get('entity_ids',[])+data.get('entity_ids',[]))
+        data=repo.loads(other['work_json'])
+        if 'query_to' in data:continue
+        ids=set(job['work'].get('entity_ids',[])+data.get('entity_ids',[]))
         if len(ids)>MAX_ENTITY_IDS:continue
         job['work']['entity_ids']=sorted(ids)
         job['work']['history_ids']=sorted(set(job['work'].get('history_ids',[])+data.get('history_ids',[])))
@@ -86,9 +100,60 @@ def scoped(ctx,job):
     return {**ctx,'scope':'group' if job['ad_group_id'] else 'campaign','campaign_id':job['campaign_id'],'ad_group_id':job['ad_group_id']}
 
 
+def overlapping_daily(c,ctx,job,clock):
+    """按同活动、同类型合并旧回扫范围。只规划读取，其他任务在末页验证通过前保持原样。"""
+    if (job['lane']!='daily' or job['entity_type']=='CATALOG' or job['ad_group_id']
+            or job['work'].get('gaps') or job['work'].get('split')):
+        return []
+    hi=job['work'].get('query_to',job['to_ms'])
+    if hi>clock:
+        return []
+    fixed=job['page_no'] or job['saved_count'] or 'query_to' in job['work']
+    floor=job['from_ms'] if fixed else max(hi-7*jobs.DAY+1,clock-90*jobs.DAY+60000)
+    c.execute(f"""SELECT id,batch_key,from_ms,work_json,status FROM amazon_ads_history_jobs
+        WHERE {jobs.ACCOUNT} AND lane='daily' AND campaign_id=%s AND ad_group_id IS NULL
+        AND entity_type=%s AND id<>%s AND erp_history_id IS NULL AND status IN ('queued','retry')
+        AND page_no=0 AND saved_count=0 AND from_ms>=%s AND to_ms<=%s AND next_attempt_ms<=%s
+        ORDER BY id LIMIT 256""", (*jobs.identity(ctx),job['campaign_id'],job['entity_type'],job['id'],floor,hi,clock))
+    covered=[]
+    for row in c.fetchall():
+        work=repo.loads(row['work_json'])
+        if (work.get('entity_ids')!=job['work'].get('entity_ids') or work.get('gaps')
+                or work.get('history_ids') or work.get('page_hash') or work.get('split')):
+            continue
+        if row['status']=='retry' and (work.get('last_error') or {}).get('status')!=429:
+            continue
+        covered.append(row)
+    if covered and not fixed:
+        lo=min(row['from_ms'] for row in covered)
+        if lo<job['from_ms']:
+            job['work']['original_from_ms']=job['from_ms']
+            job['from_ms']=lo
+            save(c,job,from_ms=lo,work_json=job['work'])
+    return covered
+
+
+def complete_covered(c,ctx,job,covered):
+    """主任务与被覆盖的旧窗口同事务提交。拆窗、缺页、回滚都不能替代采集。"""
+    batches=set()
+    for row in covered:
+        work=repo.loads(row['work_json'])
+        work['merged_into']=job['id']
+        c.execute("""UPDATE amazon_ads_history_jobs SET status='merged',work_json=%s,
+            error_message='同活动同类型时间窗已完整采集' WHERE id=%s AND status=%s
+            AND page_no=0 AND saved_count=0 AND from_ms>=%s AND to_ms<=%s AND work_json=%s""",
+            (repo.dumps(work),row['id'],row['status'],job['from_ms'],job['to_ms'],row['work_json']))
+        if c.rowcount:
+            batches.add(row['batch_key'])
+    for batch in sorted(batches-{job['batch_key']}):
+        finalize_batch(c,ctx,{'lane':'daily','batch_key':batch})
+
+
 def finalize_batch(c,ctx,job):
     """只在同批所有目录/窗口终态后推进覆盖水位；有缺口保持partial，绝不伪报完整。"""
     if job['lane'] not in ('initial','daily'):return
+    c.execute("SELECT 1 FROM amazon_ads_history_jobs WHERE batch_key=%s AND status IN ('queued','retry') LIMIT 1",(job['batch_key'],))
+    if c.fetchone():return
     c.execute('SELECT status,COUNT(*) n FROM amazon_ads_history_jobs WHERE batch_key=%s GROUP BY status',(job['batch_key'],))
     states={r['status']:r['n'] for r in c.fetchall()}
     if any(k not in jobs.TERMINAL for k in states):return
@@ -96,12 +161,28 @@ def finalize_batch(c,ctx,job):
     if not catalog:return
     root=repo.ensure_state(c,jobs.root_context(ctx));meta=repo.loads(root['work_json'])
     partial=bool(states.get('partial') or states.get('gap'))
-    if job['lane']=='daily':meta['daily_through_ms']=max(meta.get('daily_through_ms',0),catalog['to_ms'])
-    else:meta['initial_completed_ms']=catalog['to_ms']
+    through=meta.get('daily_through_ms') or 0
+    daily=job['lane']=='daily' and not partial
+    if daily:
+        # 较新批次可能先完成，记录不连续的区间，等中间缺口完整补齐后再推进。
+        intervals=meta.get('daily_intervals',[])+[[catalog['from_ms'],catalog['to_ms']]]
+        pending=[]
+        for lo,hi in sorted(intervals):
+            if not through or lo<=through+1:
+                through=max(through,hi)
+            elif pending and lo<=pending[-1][1]+1:
+                pending[-1][1]=max(pending[-1][1],hi)
+            else:
+                pending.append([lo,hi])
+        meta.update(daily_through_ms=through,daily_intervals=pending)
+    elif job['lane']=='initial' and not partial:
+        meta['initial_completed_ms']=catalog['to_ms']
+    elif not partial:
+        return
     c.execute('''UPDATE amazon_ads_history_sync SET work_json=%s,status=%s,error_message=%s,
-        last_success_ms=IF(%s,%s,last_success_ms),deep_success_ms=IF(%s,%s,deep_success_ms) WHERE id=%s''',
+        last_success_ms=IF(%s,GREATEST(COALESCE(last_success_ms,0),%s),last_success_ms),deep_success_ms=IF(%s,%s,deep_success_ms) WHERE id=%s''',
         (repo.dumps(meta),'partial' if partial else 'success','存在已记录的过期缺口，非完整历史' if partial else '',
-         job['lane']=='daily',catalog['to_ms'],job['lane']=='initial' and not partial,catalog['to_ms'],root['id']))
+         daily,through,job['lane']=='initial' and not partial,catalog['to_ms'],root['id']))
 
 
 def catalog_result(c,ctx,job,result):
@@ -151,7 +232,7 @@ def history_result(c,ctx,job,result):
         middle=(job['from_ms']+hi)//2
         for lo,end in ((job['from_ms'],middle),(middle+1,hi)):
             jobs.insert(c,ctx,job['lane'],job['entity_type'],lo,end,job['batch_key'],campaign=job['campaign_id'],group=job['ad_group_id'],
-                work={k:v for k,v in job['work'].items() if k not in ('query_to','page_hash')},key=['split',job['job_key'],lo,end])
+                work={**{k:v for k,v in job['work'].items() if k not in ('query_to','page_hash')},'split':True},key=['split',job['job_key'],lo,end])
         save(c,job,status='merged',error_message='窗口超过分页上限，已拆分继续')
         return 0
     if len(rows)!=min(PAGE_SIZE,max(0,total-job['page_no']*PAGE_SIZE)):
@@ -190,7 +271,35 @@ def history_result(c,ctx,job,result):
         c.execute('UPDATE amazon_ads_history SET sync_status=%s,error_message=%s WHERE id IN ('+','.join(['%s']*len(unmatched))+') AND platform_time_ms IS NULL',('pending',note,*unmatched))
     save(c,job,status=state,page_no=0 if unmatched else job['page_no'],attempts=attempts,next_attempt_ms=due,
          work_json=job['work'],error_message=note,saved_count=job['saved_count']+saved)
+    if state=='completed' and hi==job['to_ms'] and job.get('covered'):
+        complete_covered(c,ctx,job,job['covered'])
     return saved
+
+
+def _throttle_check(ctx, endpoint, count):
+    sync_result('ads','history_throttled','广告历史持续限流，正在退避补查',
+                ctx['shop_id'],bool(count),market=ctx['marketplace_id'],
+                scope=jobs.identity(ctx),ref=endpoint,source=endpoint,qty=count,status=429)
+
+
+def _endpoint(job):
+    return 'catalog' if job['entity_type']=='CATALOG' else 'history'
+
+
+def _progress(c,ctx,job):
+    """目录成功不能解除历史接口限流。按账户记录下一轮优先队列，避免限流时只消费第一路。"""
+    root=repo.ensure_state(c,jobs.root_context(ctx))
+    meta=repo.loads(root['work_json'])
+    endpoint=_endpoint(job)
+    recovered=meta.pop(endpoint+'_throttles',0)
+    meta['next_turn']=(meta.get('next_turn',0)+1)%MAX_CALLS
+    clock=repo.now_ms()
+    paced=endpoint=='history' and meta.get('pace_until_ms',0)>clock
+    c.execute("""UPDATE amazon_ads_history_sync SET next_retry_ms=%s,work_json=%s,
+        failures=0,error_message=IF(error_message LIKE %s OR error_message LIKE %s,'',error_message)
+        WHERE id=%s""",(clock+(60000 if paced else 2000),repo.dumps(meta),'Amazon历史限流%',
+                        '广告历史授权不可用%',root['id']))
+    return recovered, paced
 
 
 def fail(ctx,job,error):
@@ -203,28 +312,47 @@ def fail(ctx,job,error):
           else f'历史查询异常（{type(error).__name__}），原事件和页码保留')[:500]
     clock=repo.now_ms();attempts=job['attempts']+1;delay=min(3600000,300000*2**min(attempts-1,4))
     if status==429:
+        attempts=job['attempts']
+        endpoint=_endpoint(job)
+        delay=300000
         value=error.response.headers.get('Retry-After','')
-        try:delay=max(delay,int(value)*1000 if str(value).isdigit() else int(parsedate_to_datetime(value).timestamp()*1000)-clock)
-        except (ValueError,TypeError,OverflowError):pass
+        try:
+            retry=int(value)*1000 if str(value).isdigit() else int(parsedate_to_datetime(value).timestamp()*1000)-clock
+            if 0 < clock+retry <= 253402300799999:
+                delay=max(delay,retry)
+        except (ValueError,TypeError,OverflowError,OSError,AttributeError):
+            pass
     with repo.transaction() as c:
         # 响应处理事务可能回滚；不能把内存里已推进的页码/摘要当作落库检查点。
         c.execute('SELECT work_json FROM amazon_ads_history_jobs WHERE id=%s FOR UPDATE',(job['id'],))
         persisted=c.fetchone()
         work=repo.loads(persisted['work_json'])
+        root=repo.ensure_state(c,jobs.root_context(ctx))
+        if status==429:
+            meta=repo.loads(root['work_json'])
+            count=meta.get(endpoint+'_throttles',0)+1
+            meta[endpoint+'_throttles']=count
+            delay=max(delay,min(3600000,300000*2**min(count-1,4)))
+            if endpoint=='history':
+                meta['pace_until_ms']=clock+jobs.DAY
+            c.execute('UPDATE amazon_ads_history_sync SET work_json=%s WHERE id=%s',(repo.dumps(meta),root['id']))
         if status:
             # 仅保留平台排障白名单响应头，不保存授权、Cookie或完整响应正文。
             allowed=('x-amzn-RequestId','x-amzn-ErrorType','amazon-advertising-api-throttled','Retry-After','Date')
             work['last_error']={'status':status,'at_ms':clock,'headers':{key:str(error.response.headers[key])[:200] for key in allowed if key in error.response.headers}}
-        save(c,job,status='failed' if attempts>=6 else 'retry',attempts=attempts,next_attempt_ms=clock+delay,error_message=note,work_json=work)
+        else:
+            work['last_error']={'at_ms':clock,'type':type(error).__name__}
+        exhausted=status!=429 and attempts>=6
+        save(c,job,status='failed' if exhausted else 'retry',attempts=attempts,next_attempt_ms=clock+delay,error_message=note,work_json=work)
         ids=job['work'].get('history_ids',[])
-        if ids:c.execute('UPDATE amazon_ads_history SET sync_status=%s,error_message=%s WHERE id IN ('+','.join(['%s']*len(ids))+') AND platform_time_ms IS NULL',('failed' if attempts>=6 else 'pending',note,*ids))
+        if ids:c.execute('UPDATE amazon_ads_history SET sync_status=%s,error_message=%s WHERE id IN ('+','.join(['%s']*len(ids))+') AND platform_time_ms IS NULL',('failed' if exhausted else 'pending',note,*ids))
         if status in (401,403,429) or isinstance(error,requests.RequestException):
-            root=repo.ensure_state(c,jobs.root_context(ctx))
             c.execute('UPDATE amazon_ads_history_sync SET next_retry_ms=%s,failures=failures+1,error_message=%s WHERE id=%s',
                       (max(root['next_retry_ms'],clock+delay),note,root['id']))
         else:
-            root=repo.ensure_state(c,jobs.root_context(ctx))
             c.execute('UPDATE amazon_ads_history_sync SET next_retry_ms=GREATEST(next_retry_ms,%s) WHERE id=%s',(clock+2000,root['id']))
+    if status==429 and count>=3:
+        _throttle_check(ctx,endpoint,count)
     return status in (401,403,429) or isinstance(error,requests.RequestException)
 
 
@@ -237,7 +365,8 @@ def run_account(ctx,budget=90):
         with lock_conn.cursor() as c:c.execute('SELECT GET_LOCK(%s,0) acquired',(lock_name,));acquired=c.fetchone()['acquired']==1
         if not acquired:return {'status':'pending','message':'同账户历史消费者正在处理，本轮无外部请求','calls':0}
         with repo.transaction() as c:
-            jobs.prepare(c,ctx,repo.now_ms())
+            _,meta,_=jobs.prepare(c,ctx,repo.now_ms())
+            turn=meta.get('next_turn',0)
             merged=history.reconcile_saved(c,jobs.root_context(ctx))
         for _ in range(40):
             if calls>=MAX_CALLS or time.monotonic()>=deadline:break
@@ -245,11 +374,11 @@ def run_account(ctx,budget=90):
                 root=repo.ensure_state(c,jobs.root_context(ctx));clock=repo.now_ms()
                 if root['next_retry_ms']>clock:
                     if calls and root['next_retry_ms']-clock<=2000:wait=(root['next_retry_ms']-clock)/1000
-                    else:return {'status':'pending','message':'账户冷却中，未请求历史接口','next_retry_ms':root['next_retry_ms'],'calls':calls,'saved':saved,'reconciled':merged}
+                    else:return {'status':'failed' if errors else 'pending','message':'账户冷却中，暂不继续请求历史接口','next_retry_ms':root['next_retry_ms'],'calls':calls,'saved':saved,'reconciled':merged}
                 else:wait=0
             if wait:time.sleep(wait)
             with repo.transaction() as c:
-                job=select_job(c,ctx,calls,repo.now_ms())
+                job=select_job(c,ctx,turn+calls,repo.now_ms())
                 if not job:break
                 scoped(ctx,job)
                 merge_changes(c,ctx,job,repo.now_ms())
@@ -258,12 +387,15 @@ def run_account(ctx,budget=90):
                     save(c,job,status='completed',error_message='已由本地平台证据关联，无需再次请求');continue
                 if job['entity_type']!='CATALOG' and not job['campaign_id']:
                     save(c,job,status='unmatched',error_message='原请求缺少可靠活动归属，未扩大成全账户查询');continue
+                job['covered']=overlapping_daily(c,ctx,job,repo.now_ms())
                 root=repo.ensure_state(c,jobs.root_context(ctx))
                 c.execute('UPDATE amazon_ads_history_sync SET last_attempt_ms=%s WHERE id=%s',(repo.now_ms(),root['id']))
             try:
                 latest=repo.account(ctx['shop_id']);scoped(latest,job)
                 if client is None:client=get_ads_api_client(ctx['shop_id'])
-                if str(client.profile_id)!=ctx['profile_id'] or client.region!=ctx['region']:raise repo.HistoryError('采集客户端身份与队列不符',409)
+                if (str(client.profile_id)!=ctx['profile_id'] or client.region!=ctx['region']
+                        or client.credential_group_id!=ctx['credential_group_id'] or client.marketplace_id!=ctx['marketplace_id']):
+                    raise repo.HistoryError('采集客户端身份与队列不符',409)
                 calls+=1
                 if job['entity_type']=='CATALOG':
                     result=client.list_sp_campaigns(state_filter=['ENABLED','PAUSED','ARCHIVED'],max_results=100,next_token=job['work'].get('token'))
@@ -276,17 +408,22 @@ def run_account(ctx,budget=90):
                     if job['entity_type']=='CATALOG':catalog_result(c,ctx,job,result)
                     count=0 if job['entity_type']=='CATALOG' else history_result(c,ctx,job,result)
                     finalize_batch(c,ctx,job)
-                    root=repo.ensure_state(c,jobs.root_context(ctx))
-                    c.execute("UPDATE amazon_ads_history_sync SET next_retry_ms=%s,failures=0,error_message=IF(error_message LIKE %s OR error_message LIKE %s,'',error_message) WHERE id=%s",(repo.now_ms()+2000,'Amazon历史限流%','广告历史授权不可用%',root['id']))
+                    recovered,paced=_progress(c,ctx,job)
+                if recovered:
+                    _throttle_check(ctx,_endpoint(job),0)
                 saved+=count
                 print(f"历史只读任务#{job['id']} · {job['lane']} · 活动{job['campaign_id'] or '目录'} · {job['entity_type']} · 页{job['page_no']}已处理",flush=True)
+                if paced:break
             except Exception as error:
-                errors+=1
                 stop=fail(ctx,job,error)
                 with repo.transaction() as c:
                     c.execute('SELECT error_message,next_attempt_ms FROM amazon_ads_history_jobs WHERE id=%s',(job['id'],))
                     failed=c.fetchone()
                 print(f"历史只读任务#{job['id']} · {job['lane']} · 活动{job['campaign_id'] or '目录'} · {job['entity_type']}：{failed['error_message']}；下次到期UTC毫秒{failed['next_attempt_ms']}",flush=True)
+                if isinstance(error,requests.HTTPError) and getattr(error.response,'status_code',None)==429 and not errors:
+                    return {'status':'pending','message':'Amazon 限流，已保留断点等待只读补查',
+                            'calls':calls,'saved':saved,'reconciled':merged,'next_retry_ms':failed['next_attempt_ms']}
+                errors+=1
                 if stop:break
         return {'status':'failed' if errors else 'partial' if calls else 'idle','message':'部分历史查询需重试或核对，其他任务保留' if errors else '已处理到期队列；每日/首次和未匹配任务按原断点继续',
                 'calls':calls,'saved':saved,'reconciled':merged}

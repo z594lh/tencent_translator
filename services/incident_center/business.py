@@ -29,6 +29,24 @@ def ads_reports(client, stage, result):
         ads_result(client,result['shop_id'],stage,title,kind in failed,day=result['date'],kind=kind)
 
 
+def _quote_finding(line, reasons, evidence):
+    """仅区分告警原因，不修改暂估价格或审计。"""
+    causes = set(evidence.get('quote_gap_reasons') or ())
+    if ('report_sync_gap_estimate' in reasons or evidence.get('failed_snapshot_id')
+            or evidence.get('sync_error_code') or any(c.startswith('price_snapshot_') for c in causes)
+            or causes.intersection({'price_sync_failed', 'invalid_price_snapshot'})):
+        return 'quote_gap', '报价同步存在缺口，已暂估'
+    if 'promotion_validation_issues' in causes:
+        if evidence.get('promotion_issue') == 'PRICE_THRESHOLD_NOT_MET':
+            return 'promotion_price_threshold', '促销未达到价格门槛，已按商品报价暂估'
+        return 'promotion_validation_issues', '促销校验未通过，已按商品报价暂估'
+    if causes and causes <= {'conditional_promotion_unconfirmed', 'customer_or_purchase_eligibility_unconfirmed'}:
+        if line.get('order_status') == 'Pending' and line.get('item_price_amount') is None:
+            return None, None
+        return 'promotion_unconfirmed', '优惠适用条件待核实，已按商品报价暂估'
+    return 'quote_estimate', '成交价无法确认，已按商品报价暂估'
+
+
 @isolated
 def report_day(shop_id, day, observation):
     """仅在日报与 SKU 核对且提交完成后，对同一店铺、账户、日期复核异常。"""
@@ -45,7 +63,9 @@ def report_day(shop_id, day, observation):
         elif 'report_order_price_fallback' in reasons:
             code, title = 'order_price_invalid', '订单金额异常，已使用报价暂估'
         elif 'report_sync_gap_estimate' in reasons or 'report_catalog_estimate' in reasons:
-            code, title = 'quote_gap', '报价同步存在缺口，已暂估'
+            code, title = _quote_finding(line, reasons, evidence)
+            if not code:
+                continue
         else:
             continue
         adjustment = evidence.get('adjustment')
