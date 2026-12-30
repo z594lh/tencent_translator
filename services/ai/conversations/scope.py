@@ -1,4 +1,5 @@
 """复核会话与托管商品的当前账户范围。"""
+from services.permissions.shop_scope import current as shop_scope
 from services.ai import database
 from core.validation import DomainError, positive_id
 
@@ -11,6 +12,7 @@ def managed_identity(managed_id):
             (positive_id(managed_id,'托管编号'),))
         managed=cur.fetchone()
     if not managed:raise DomainError('托管ASIN不存在',404)
+    shop_scope().require(managed['shop_id'])
     if managed['account_marketplace']!=managed['marketplace_id']:raise DomainError('店铺站点已变化，请先核对托管范围',409)
     identity={key:managed[key] for key in ('credential_group_id','region','marketplace_id','ads_profile_id','asin')}
     identity['id']=managed['shop_id']

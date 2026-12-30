@@ -1,4 +1,5 @@
 """按店铺读取库存周转与统计。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.business_reports.filters import _to_json_serializable, _parse_pagination, _get_shop_id_optional
 
@@ -20,6 +21,7 @@ def list_inventory_turnover(query_args):
         try:
             where_clauses = []
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -82,6 +84,7 @@ def inventory_turnover_by_status(query_args):
         try:
             where_clauses = ["stock_status = %s"]
             params = [status]
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if keyword:
@@ -129,6 +132,7 @@ def inventory_turnover_stats(query_args):
         try:
             where_clauses = []
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -168,7 +172,7 @@ def inventory_turnover_stats(query_args):
                 """, params)
                 overall = cursor.fetchone()
                 cursor.execute("SELECT COUNT(*) AS n FROM v_inventory_classified WHERE missing_since IS NOT NULL AND catalog_state<>'history'"
-                               + (" AND shop_id=%s" if shop_id is not None else ""), params)
+                               + " AND " + shop_scope().condition("shop_id") + (" AND shop_id=%s" if shop_id is not None else ""), params)
                 overall['missing_count'] = cursor.fetchone()['n']
 
             return ({

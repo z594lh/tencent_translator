@@ -8,6 +8,7 @@ import re
 import uuid
 import pymysql
 from services.permissions.authority import Authority
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from core.validation import DomainError, positive_id
 
@@ -70,7 +71,7 @@ def create(body, created_by):
         with conn.cursor() as cur:
             scope = Authority(cur, created_by, write=True)
             scope.require(None if kind == 'ai' else 'system:user_manage')
-            if not scope.admin and not scope.assignable_roles(cur):
+            if not scope.admin and not any(scope.roles[r]['purpose']=='function' for r in scope.assignable_roles(cur)):
                 raise DomainError('没有可分配的下级角色，不能新增人员', 403)
             # 多进程同时新增 AI 也只能建立一个；锁在提交/回滚后释放。
             if kind == 'ai':
@@ -119,8 +120,10 @@ def listing(params):
             rows=cur.fetchall()
             grouped = {u['id']: [] for u in rows}
             if grouped:
-                cur.execute('''SELECT ur.user_id,r.id,r.name,r.code FROM roles r JOIN user_roles ur ON ur.role_id=r.id
-                    WHERE ur.user_id IN %s AND r.status=1 ORDER BY r.id''', (tuple(grouped),))
+                cur.execute(f'''SELECT ur.user_id,r.id,r.name,r.code FROM roles r JOIN user_roles ur ON ur.role_id=r.id
+                    WHERE ur.user_id IN %s AND r.status=1 AND NOT EXISTS
+                        (SELECT 1 FROM role_shops rs WHERE rs.role_id=r.id AND NOT ({shop_scope().condition('rs.shop_id')}))
+                    ORDER BY r.id''', (tuple(grouped),))
                 for role in cur.fetchall():
                     grouped[role.pop('user_id')].append(role)
             for user in rows:

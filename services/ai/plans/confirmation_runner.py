@@ -22,6 +22,7 @@ def consume(task,*,stopping):
         if frozen.get('approval_version') and not rules.can_approve(access.authorize(current['actor_id'],'ai_approvals:approve'),daily):
             raise DomainError('审批权限已变更，已停止执行',403)
         if daily:
+            access.for_actor(current['actor_id']).require(target['shop_id'])
             access.authorize(current['actor_id'],'ai_operations:manage')
             access.authorize(current['actor_id'],'ai_chat:execute')
             if (not personal or personal.get('owner_user_id') or not target['enabled']

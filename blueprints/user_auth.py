@@ -5,7 +5,10 @@ import os
 import uuid
 from flask import Blueprint, request, jsonify
 from datetime import datetime
+from functools import wraps
 from core.auth import require_login, require_permission
+from core.validation import DomainError
+from blueprints.shop_access import authorize
 from services.permissions.sessions import get_user_by_token
 from dotenv import load_dotenv
 
@@ -76,7 +79,14 @@ def _delete_avatar_file(avatar_url):
 
 
 def login_required(f):
-    return require_login(f, lambda token: get_user_by_token(token))
+    @wraps(f)
+    def checked(*args, **kwargs):
+        try:
+            authorize(request.current_user)
+            return f(*args, **kwargs)
+        except DomainError as error:
+            return jsonify(status='error',message=str(error)), error.status
+    return require_login(checked, lambda token: get_user_by_token(token))
 
 
 def permission_required(code):

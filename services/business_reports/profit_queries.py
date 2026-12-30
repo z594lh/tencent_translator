@@ -1,4 +1,5 @@
 """SKU 利润、排行和汇总。"""
+from services.permissions.shop_scope import current as shop_scope
 from datetime import datetime, timedelta
 from core.database import get_db_connection
 from services.business_reports import calendar, checks, changes
@@ -26,6 +27,7 @@ def list_sku_profit(query_args):
             where_clauses = []
             params = []
 
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -93,6 +95,7 @@ def sku_profit_summary(query_args):
         try:
             where_clauses = []
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -160,6 +163,7 @@ def sku_profit_top(query_args):
         try:
             where_clauses = []
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -219,6 +223,7 @@ def sku_profit_aggregate(query_args):
         try:
             where_clauses = []
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:

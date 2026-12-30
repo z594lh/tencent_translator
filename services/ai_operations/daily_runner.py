@@ -1,5 +1,6 @@
 """每日ASIN托管：真实AI分析→正式执行/回读→优化账本与次日记忆。"""
 from services.ai import database
+from services.permissions.shop_scope import for_actor
 from services.ai.providers import registry as models
 from datetime import datetime, timedelta, timezone
 from core.validation import DomainError, positive_id
@@ -63,13 +64,20 @@ def run_one(managed_id,actor=None,source='manual',now=None,authorize=None,task=N
     def active():
         """每个付费或执行阶段前重新检查权限与托管启停状态。"""
         check()
+        for_actor(actor).require(managed['shop_id'])
         latest=store.get_target(managed['id'])
         if not latest['enabled']:raise DomainError('托管已暂停，剩余行动未执行',409)
+        if latest['actor_id'] != managed['actor_id']:
+            raise DomainError('托管授权人已变化，本次剩余行动未执行',409)
+        if str(latest['actor_id']) != str(actor):
+            authorize_actor(latest['actor_id'])
         if latest.get('executor_user_id')!=managed.get('executor_user_id'):
             raise DomainError('AI执行人配置已变化，本次剩余行动未执行',409)
         execution_identity(latest)
     with lock(managed):
         from services.ai.tasks import chat_tasks
+        for_actor(actor).require(managed['shop_id'])
+        for_actor(managed['actor_id']).require(managed['shop_id'])
         bind(task)
         # 入队时已经复核过权限；实际消费仍须复核，旧授权不能继续收费或提交。
         active()

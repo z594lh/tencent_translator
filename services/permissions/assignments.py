@@ -1,6 +1,7 @@
 """权限分配只改有差异的绑定。角色与个人例外在同一事务校验及保存。"""
 from contextlib import contextmanager
 
+from .shop_scope import check_delegate, resolve, directory, current as request_scope, pause_revoked, handovers
 from .authority import Authority, effective
 from core.database import get_db_connection
 from core.validation import DomainError
@@ -31,18 +32,26 @@ def validate_ids(values):
 def roles():
     """角色成员数与授权批量读取，停用角色保留原有授权。"""
     with transaction() as cur:
-        return _list_roles(cur)
+        return _visible_roles(cur,request_scope())
+
+
+def _visible_roles(cur, scope):
+    return [row for row in _list_roles(cur) if all(scope.allows(i) for i in row['shop_ids'])]
 
 
 def _list_roles(cur):
-    cur.execute("""SELECT r.id,r.name,r.code,r.description,r.status,r.authority_level,r.created_at,
+    cur.execute("""SELECT r.id,r.name,r.code,r.description,r.status,r.purpose,r.authority_level,r.created_at,
                  (SELECT COUNT(*) FROM user_roles u WHERE u.role_id=r.id) member_count
                  FROM roles r ORDER BY r.authority_level,r.id""")
-    rows = {r['id']: dict(r, permission_ids=[]) for r in cur.fetchall()}
+    rows = {r['id']: dict(r, permission_ids=[], shop_ids=[]) for r in cur.fetchall()}
     cur.execute('SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id')
     for item in cur.fetchall():
         if item['role_id'] in rows:
             rows[item['role_id']]['permission_ids'].append(item['permission_id'])
+    cur.execute('SELECT role_id,shop_id FROM role_shops ORDER BY role_id,shop_id')
+    for item in cur.fetchall():
+        if item['role_id'] in rows:
+            rows[item['role_id']]['shop_ids'].append(item['shop_id'])
     return [dict(r, permission_count=len(r['permission_ids'])) for r in rows.values()]
 
 
@@ -57,14 +66,26 @@ def _snapshot(cur, user_id, lock=False):
     role_ids = [r['role_id'] for r in cur.fetchall()]
     cur.execute('SELECT permission_id,is_grant FROM user_permissions WHERE user_id=%s ORDER BY permission_id', (user_id,))
     personal = cur.fetchall()
+    cur.execute('SELECT shop_id,is_grant FROM user_shops WHERE user_id=%s ORDER BY shop_id',(user_id,))
+    shops = cur.fetchall()
     return {'role_ids': role_ids,
+            'shop_ids':[s['shop_id'] for s in shops if s['is_grant']],
+            'deny_shop_ids':[s['shop_id'] for s in shops if not s['is_grant']],
             'grant_ids': [r['permission_id'] for r in personal if r['is_grant']],
             'deny_ids': [r['permission_id'] for r in personal if not r['is_grant']]}
 
 
 def user_access(user_id):
     with transaction() as cur:
-        return _snapshot(cur, user_id)
+        state = _snapshot(cur, user_id)
+        scope = request_scope()
+        if not scope.admin and state['role_ids']:
+            cur.execute('SELECT shop_id FROM role_shops WHERE role_id IN %s',(tuple(state['role_ids']),))
+            for row in cur.fetchall():
+                scope.require(row['shop_id'])
+        for sid in state['shop_ids'] + state['deny_shop_ids']:
+            scope.require(sid)
+        return state
 
 
 def _check_targets(cur, table, ids):
@@ -95,6 +116,8 @@ def visible_menus(menus, codes, is_admin):
     visible = []
     for item in menus:
         code = item['permission_code']
+        if code=='tasks:page' and not is_admin():
+            continue
         if item['permission_id'] is not None and not code:
             continue
         if code and code not in codes:
@@ -125,7 +148,10 @@ def workspace(actor):
         # 分配所需的只读目录与授权范围来自同一快照，无需开放全局定义编辑权。
         if 'users' in sections or 'roles' in sections:
             cur.execute('SELECT id,code,name,module,type,description FROM permissions ORDER BY module,type,id')
-            info.update(catalog=cur.fetchall(), roles=_list_roles(cur))
+            catalog = cur.fetchall()
+            allowed = resolve(cur,actor)
+            info.update(catalog=catalog, roles=_visible_roles(cur,allowed), shops=directory(cur,allowed),
+                        handovers=handovers(cur,allowed))
         return info
 
 
@@ -140,7 +166,9 @@ def change_status(actor, user_id, status):
         if row['account_type'] != 'human':
             scope.require()
         cur.execute('SELECT role_id FROM user_roles WHERE user_id=%s', (user_id,))
-        scope.check_member(user_id, [r['role_id'] for r in cur.fetchall()])
+        role_ids = [r['role_id'] for r in cur.fetchall()]
+        check_delegate(cur,scope,[user_id])
+        scope.check_member(user_id, role_ids)
         if status:
             scope.check_scope({p['id'] for p in effective(cur, user_id)})
         if status:
@@ -148,9 +176,10 @@ def change_status(actor, user_id, status):
         else:
             # 停用即注销，重新启用时不能恢复之前签发的会话。
             cur.execute('UPDATE users SET status=0,login_token=NULL,token_expire=NULL WHERE id=%s', (user_id,))
+            pause_revoked(cur,user=user_id)
 
 
-def save_role(actor, role_id, permission_ids, expected=None):
+def save_role(actor, role_id, permission_ids, expected=None, *, shops=False):
     selected = validate_ids(permission_ids)
     with transaction() as cur:
         scope = Authority(cur, actor, write=True)
@@ -159,6 +188,27 @@ def save_role(actor, role_id, permission_ids, expected=None):
             raise DomainError('只能修改下级角色，且成员中不能包含同级或上级人员', 403)
         if role_id not in scope.roles:
             raise DomainError('角色不存在', 404)
+        if shops != (scope.roles[role_id]['purpose']=='shop'):
+            raise DomainError('角色类型与授权内容不符')
+        cur.execute('SELECT user_id FROM user_roles WHERE role_id=%s',(role_id,))
+        members = [r['user_id'] for r in cur.fetchall()]
+        check_delegate(cur,scope,members,[role_id])
+        if shops:
+            resolve_scope = resolve(cur, actor)
+            for sid in selected:
+                resolve_scope.require(sid)
+            cur.execute('SELECT shop_id FROM role_shops WHERE role_id=%s',(role_id,))
+            before = {r['shop_id'] for r in cur.fetchall()}
+            if validate_ids(expected) != before:
+                raise DomainError('店铺授权已变化，请刷新',409)
+            _check_targets(cur,'amazon_shops',selected)
+            if selected - before and not scope.admin:
+                for member in members:
+                    scope.check_scope({p['id'] for p in effective(cur,member)})
+            _replace_links(cur,'role_shops','role_id','shop_id',role_id,before,selected)
+            if before - selected:
+                pause_revoked(cur,role=role_id)
+            return
         cur.execute('SELECT permission_id FROM role_permissions WHERE role_id=%s', (role_id,))
         current = {r['permission_id'] for r in cur.fetchall()}
         if expected is not None and validate_ids(expected) != current:
@@ -170,7 +220,7 @@ def save_role(actor, role_id, permission_ids, expected=None):
 
 def save_user(actor, user_id, changes, expected=None, role_snapshot=None):
     """兼容旧版只传显式允许或角色列表，未传部分不清空。"""
-    keys = {'role_ids', 'grant_ids', 'deny_ids'}
+    keys = {'shop_ids','deny_shop_ids','role_ids', 'grant_ids', 'deny_ids'}
     if not isinstance(changes, dict) or not changes or not changes.keys() <= keys:
         raise DomainError('授权内容无效')
     requested = {k: validate_ids(v) for k, v in changes.items()}
@@ -185,9 +235,23 @@ def save_user(actor, user_id, changes, expected=None, role_snapshot=None):
         if after['grant_ids'] & after['deny_ids']:
             raise DomainError('同一权限不能同时允许和拒绝，请刷新后核对', 409)
         scope.check_member(user_id, before['role_ids'] | after['role_ids'])
+        check_delegate(cur,scope,[user_id],before['role_ids'] | after['role_ids'])
+        if after['shop_ids'] & after['deny_shop_ids']:
+            raise DomainError('店铺授权冲突')
+        changed_shops = (before['shop_ids'] ^ after['shop_ids']) | (before['deny_shop_ids'] ^ after['deny_shop_ids'])
+        if changed_shops:
+            own = resolve(cur,actor)
+            for sid in changed_shops:
+                own.require(sid)
+            _check_targets(cur,'amazon_shops',changed_shops)
+            cur.execute('DELETE FROM user_shops WHERE user_id=%s AND shop_id IN %s',(user_id,tuple(changed_shops)))
+            rows = [(user_id,sid,int(sid in after['shop_ids'])) for sid in changed_shops
+                    if sid in after['shop_ids'] or sid in after['deny_shop_ids']]
+            if rows:
+                cur.executemany('INSERT INTO user_shops(user_id,shop_id,is_grant) VALUES (%s,%s,%s)',rows)
         if role_snapshot is not None:
             involved = before['role_ids'] | after['role_ids']
-            current = [{k: role[k] for k in ('id', 'authority_level', 'status', 'permission_ids')}
+            current = [{k: role[k] for k in ('id', 'authority_level', 'status', 'permission_ids','shop_ids')}
                        for role in _list_roles(cur) if role['id'] in involved]
             if current != role_snapshot:
                 raise DomainError('关联角色的权限或等级已变化，请刷新后重新确认', 409)
@@ -212,4 +276,8 @@ def save_user(actor, user_id, changes, expected=None, role_snapshot=None):
                     if pid in after['grant_ids'] or pid in after['deny_ids']]
             if rows:
                 cur.executemany('INSERT INTO user_permissions (user_id,permission_id,is_grant) VALUES (%s,%s,%s)', rows)
+        if changed_roles or changed_shops:
+            if not scope.admin:
+                scope.check_scope({p['id'] for p in effective(cur,user_id)})
+            pause_revoked(cur,user=user_id)
         return {k: sorted(v) for k, v in after.items()}

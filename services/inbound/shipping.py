@@ -1,4 +1,5 @@
 """运单、发票、箱唛及头程的公共货件匹配规则。"""
+from services.permissions.shop_scope import current as shop_scope
 from contextlib import closing
 
 from core.database import get_db_connection
@@ -20,7 +21,7 @@ def latest_waybill(cursor, sku, shop_id):
             JOIN amazon_inbound_boxes b ON b.id=i.box_row_id
             JOIN amazon_inbound_shipments s ON s.shop_id=b.shop_id AND s.shipment_id=b.shipment_id
             JOIN amazon_inbound_plans p ON p.shop_id=s.shop_id AND p.inbound_plan_id=s.inbound_plan_id
-            WHERE i.sku=%s AND {VALID} LIMIT 2
+            WHERE i.sku=%s AND {shop_scope().condition('s.shop_id')} AND {VALID} LIMIT 2
         """, (sku,))
         shops = cursor.fetchall()
         if len(shops) > 1:
@@ -91,7 +92,7 @@ def waybill_items(cursor, shipment_ids):
                    COALESCE(a.packed_quantity,a.allocated_quantity) quantity
             FROM amazon_inbound_shipments s JOIN v_inbound_shipment_skus a USING(shop_id,shipment_id)
             JOIN amazon_inbound_plans p ON p.shop_id=s.shop_id AND p.inbound_plan_id=s.inbound_plan_id
-            WHERE s.shipment_confirmation_id IN ({slots}) AND {VALID} AND {UNAMBIGUOUS}
+            WHERE s.shipment_confirmation_id IN ({slots}) AND {shop_scope().condition('s.shop_id')} AND {VALID} AND {UNAMBIGUOUS}
             ORDER BY a.sku
         """, tuple(shipment_ids))
         for item in cursor.fetchall():

@@ -1,390 +1,229 @@
-"""店铺设置、校验及默认店铺权限。"""
-from services.shops.repository import binding_candidates, get_all_active_shops
-from core.database import get_db_connection
-from services.permissions.catalog import has_permission
+"""店铺接入、授权检查与生命周期。远程验证期间不持有数据库连接。"""
+import re
 
+from pymysql.err import IntegrityError
 
-VALID_REGIONS = {'na', 'eu', 'fe'}
-
-
-def _validate_shop_data(data: dict, is_update: bool = False) -> dict:
-    """校验并提取店铺数据，返回 (errors, cleaned_data)"""
-    errors = {}
-    cleaned = {}
-
-    shop_name = data.get('shop_name', '').strip()
-    if not shop_name:
-        errors['shop_name'] = '店铺名称不能为空'
-    elif len(shop_name) > 100:
-        errors['shop_name'] = '店铺名称不能超过100个字符'
-    cleaned['shop_name'] = shop_name
-
-    seller_id = data.get('seller_id', '').strip()
-    if not seller_id:
-        errors['seller_id'] = 'Seller ID 不能为空'
-    elif len(seller_id) > 50:
-        errors['seller_id'] = 'Seller ID 不能超过50个字符'
-    cleaned['seller_id'] = seller_id
-
-    sp_refresh_token = (data.get('sp_refresh_token') or data.get('refresh_token') or '').strip()
-    if not sp_refresh_token and not is_update:
-        errors['sp_refresh_token'] = 'SP-API Refresh Token 不能为空'
-    cleaned['sp_refresh_token'] = sp_refresh_token
-
-    group = data.get('credential_group_id')
-    cleaned['credential_group_id'] = None
-    if group not in (None, ''):
-        if not str(group).isascii() or not str(group).isdecimal() or len(str(group)) > 10 or int(group) < 1:
-            errors['credential_group_id'] = '凭证组 ID 必须是正整数'
-        else:
-            cleaned['credential_group_id'] = int(group)
-
-    cleaned['ads_refresh_token'] = (data.get('ads_refresh_token') or '').strip() or None
-
-    ads_profile_id = (data.get('ads_profile_id') or '').strip()
-    if ads_profile_id and len(ads_profile_id) > 32:
-        errors['ads_profile_id'] = 'ads_profile_id 不能超过32个字符'
-    cleaned['ads_profile_id'] = ads_profile_id or None
-
-    marketplace_id = data.get('marketplace_id', '').strip()
-    if not marketplace_id:
-        errors['marketplace_id'] = 'Marketplace ID 不能为空'
-    elif len(marketplace_id) > 20:
-        errors['marketplace_id'] = 'Marketplace ID 不能超过20个字符'
-    cleaned['marketplace_id'] = marketplace_id
-
-    region = data.get('region', 'na').strip().lower()
-    if region not in VALID_REGIONS:
-        errors['region'] = f'Region 必须是 na/eu/fe 之一'
-    cleaned['region'] = region
-
-    status = data.get('status')
-    if status is not None:
-        try:
-            cleaned['status'] = 1 if int(status) else 0
-        except (ValueError, TypeError):
-            errors['status'] = 'status 必须是 0 或 1'
-    else:
-        cleaned['status'] = 1
-
-    is_default = data.get('is_default')
-    if is_default is not None:
-        try:
-            cleaned['is_default'] = 1 if int(is_default) else 0
-        except (ValueError, TypeError):
-            errors['is_default'] = 'is_default 必须是 0 或 1'
-    else:
-        cleaned['is_default'] = 0
-
-    return errors, cleaned
+from core.database import transaction
+from core.validation import DomainError, positive_id
+from integrations.amazon.sp_api import AmazonSpApiClient
+from services.incident_center.business import sync_result
+from services.permissions.shop_scope import current, resolve
+from services.permissions.authority import active_codes
+from . import repository as repo, markets, vault
+from .credentials import AuthorizationError, client_parameters, network_options, route_url
 
 
 def list_shops():
-    """
-    查询所有启用的店铺列表（用于前端下拉选择器）
-    """
-    try:
-        shops = get_all_active_shops()
-        # 只返回前端需要的字段
-        data = [
-            {
-                "id": shop["id"],
-                "shop_name": shop["shop_name"],
-                "seller_id": shop["seller_id"],
-                "marketplace_id": shop["marketplace_id"],
-                "region": shop["region"],
-                "is_default": shop["is_default"],
-            }
-            for shop in shops
-        ]
-        return ({
-            "status": "success",
-            "data": data
-        })
-    except Exception as e:
-        print(f"[Shops] 查询店铺列表异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+    with transaction() as cur:
+        return repo.active_options(cur)
 
 
-def list_all_shops():
-    """
-    查询所有店铺（含禁用），用于管理后台
-    """
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, credential_group_id, shop_name, seller_id,
-                           marketplace_id, region,
-                           status, is_default, created_at, updated_at
-                    FROM amazon_shops
-                    ORDER BY id
-                """)
-                rows = cursor.fetchall()
-                return ({
-                    "status": "success",
-                    "data": rows
-                })
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 查询所有店铺异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+def overview(include_groups, manage_apps=False):
+    admin = current().admin
+    manage_apps = manage_apps and admin
+    include_groups = include_groups and admin
+    with transaction() as cur:
+        rows = repo.shop_rows(cur)
+        if not manage_apps:
+            for row in rows:
+                row.pop('proxy_ref',None)
+                row.pop('group_route',None)
+        if admin:
+            cur.execute("""SELECT rs.shop_id,r.name FROM role_shops rs JOIN roles r ON r.id=rs.role_id
+                        WHERE r.purpose='shop' AND r.status=1 ORDER BY r.id""")
+            names = {}
+            for item in cur.fetchall():
+                names.setdefault(item['shop_id'],[]).append(item['name'])
+            for row in rows:
+                row['shop_roles'] = names.get(row['id'],[])
+        groups = repo.group_options(cur) if include_groups else []
+    return dict(data=rows, setup=dict(admin=admin, groups=groups, markets=markets.options(),
+                networks=network_options() if manage_apps else []))
 
 
 def get_shop(shop_id):
-    """
-    只返回授权状态，编辑时未提交新凭证则保留原值。
-    """
+    with transaction() as cur:
+        rows = repo.shop_rows(cur, shop_id)
+    row = _existing(rows[0] if rows else None)
+    if not current().admin:
+        row.pop('proxy_ref',None)
+        row.pop('group_route',None)
+    return row
+
+
+def _existing(row):
+    if not row:
+        raise DomainError('店铺不存在', 404)
+    return row
+
+
+def _text(value, label, limit):
+    if not isinstance(value, str) or not value.strip() or len(value.strip()) > limit:
+        raise DomainError(f'{label}不能为空，最多 {limit} 个字符')
+    return value.strip()
+
+
+def _flag(value):
+    if str(value) not in ('0', '1', 'True', 'False'):
+        raise DomainError('店铺状态或默认标记无效')
+    return int(str(value) in ('1', 'True'))
+
+
+def _require(cur, actor, *permissions):
+    if not set(permissions) <= active_codes(cur, actor, lock=True):
+        raise DomainError('当前账号无权执行此操作，请刷新后重试', 403)
+
+
+def _prepare(data, old):
+    if not isinstance(data, dict) or not data:
+        raise DomainError('请填写店铺资料')
+    if data.get('ads_refresh_token') or data.get('ads_profile_id') not in (None, '', old.get('ads_profile_id')):
+        raise DomainError('请通过广告授权流程绑定广告账户')
+    row = dict(old)
+    row['shop_name'] = _text(data.get('shop_name', old.get('shop_name')), '店铺名称', 100)
+    row['status'] = _flag(data.get('status', old.get('status', 1)))
+    row['is_default'] = _flag(data.get('is_default', old.get('is_default', 0)))
+    if old.get('is_default') and not (row['is_default'] and row['status']):
+        raise DomainError('请先选择其他店铺作为默认店铺')
+    if not row['status'] and (row['is_default'] or old.get('status')):
+        raise DomainError('停用店铺请使用单独的停用操作，默认店铺须保持启用')
+    group = data.get('credential_group_id')
+    if group not in (None, ''):
+        row['credential_group_id'] = positive_id(group, '凭证组')
+    for key, label, limit in [('seller_id','卖家 ID',50), ('marketplace_id','站点',20)]:
+        value = _text(data.get(key, old.get(key)), label, limit)
+        row[key] = value if old else value.upper()
+    region = markets.REGION_BY_MARKETPLACE.get(row['marketplace_id'])
+    row['region'] = _text(data.get('region', old.get('region', region)), '区域', 2).lower()
+    if old and any(old[k] != row[k] for k in ('seller_id','marketplace_id','region','credential_group_id')):
+        raise DomainError('卖家、站点、区域和应用组关联历史数据，不能在编辑中换绑')
+    token = data.get('sp_refresh_token') or data.get('refresh_token')
+    if token:
+        row['sp_refresh_token'] = _text(token, 'SP-API 刷新令牌', 8192)
+        if row['sp_refresh_token'].startswith(vault.PREFIX):
+            raise DomainError('请填写亚马逊签发的刷新令牌')
+    if 'proxy_ref' in data:
+        row['proxy_ref'] = data['proxy_ref'] or None
+        if row['proxy_ref']:
+            try:
+                route_url(row['proxy_ref'])
+            except AuthorizationError as exc:
+                raise DomainError(str(exc)) from None
+    return row
+
+
+def _group(cur, row, lock=False):
+    groups = repo.sp_groups(cur, row.get('credential_group_id'), lock)
+    if not groups:
+        raise DomainError('未找到启用的应用凭证组，请联系管理员')
+    if len(groups) > 1:
+        raise DomainError('有多个应用，请选择生成此授权的凭证组')
+    return groups[0]
+
+
+def _record(row, failed, error=None):
+    sync_result('shops', 'sp_access', '店铺 SP-API 访问检查未通过', row.get('id', 0), failed,
+                market=row['marketplace_id'], scope=(row['seller_id'],row['region'],row['credential_group_id']),
+                error=error)
+
+
+def _probe(row, group):
+    if markets.REGION_BY_MARKETPLACE.get(row['marketplace_id']) != row['region']:
+        raise DomainError('站点和区域不匹配，请核对站点配置')
+    if not re.fullmatch('[A-Za-z0-9]+', row['seller_id']):
+        raise DomainError('卖家 ID 只能包含英文字母与数字')
     try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, credential_group_id, shop_name, seller_id,
-                           (COALESCE(ads_refresh_token, '') <> '') AS ads_authorized, ads_profile_id,
-                           marketplace_id, region, status, is_default,
-                           created_at, updated_at
-                    FROM amazon_shops
-                    WHERE id = %s
-                    LIMIT 1
-                """, (shop_id,))
-                row = cursor.fetchone()
-                if not row:
-                    return ({"status": "error", "message": "店铺不存在"}), 404
-                return ({"status": "success", "data": row})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 查询店铺详情异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
-
-
-def create_shop(read_json, actor):
-    """
-    创建新店铺
-    """
+        args = client_parameters(dict(group, credential_group_id=group['id'], seller_id=row['seller_id'],
+                                     marketplace_id=row['marketplace_id'], refresh_token=row.get('sp_refresh_token'),
+                                     proxy_ref=row.get('proxy_ref') or group.get('proxy_ref')), 'sp')
+    except AuthorizationError as exc:
+        raise DomainError(str(exc)) from None
     try:
-        data = read_json() or {}
-        errors, cleaned = _validate_shop_data(data)
-        if cleaned['is_default'] and not has_permission(actor['id'], 'shops:set_default'):
-            return dict(status='error', message='无权设置默认店铺'), 403
-        if errors:
-            return ({"status": "error", "message": "参数校验失败", "errors": errors}), 400
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                groups = binding_candidates(cursor, cleaned['credential_group_id'])
-                if not groups:
-                    return dict(status='error', message='未找到启用的凭证组'), 400
-                if len(groups) != 1:
-                    return dict(status='error', message='存在多个启用的凭证组，请指定凭证组 ID'), 400
-                cleaned['credential_group_id'] = groups[0]
-
-                # 检查 seller_id + marketplace_id 是否已存在
-                cursor.execute("""
-                    SELECT id FROM amazon_shops
-                    WHERE seller_id = %s AND marketplace_id = %s
-                    LIMIT 1
-                """, (cleaned['seller_id'], cleaned['marketplace_id']))
-                if cursor.fetchone():
-                    return ({
-                        "status": "error",
-                        "message": "该 Seller ID 与 Marketplace ID 组合已存在"
-                    }), 409
-
-                cursor.execute("""
-                    INSERT INTO amazon_shops
-                    (credential_group_id, shop_name, seller_id, sp_refresh_token,
-                     ads_refresh_token, ads_profile_id, marketplace_id, region, status, is_default)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    cleaned['credential_group_id'],
-                    cleaned['shop_name'],
-                    cleaned['seller_id'],
-                    cleaned['sp_refresh_token'],
-                    cleaned['ads_refresh_token'],
-                    cleaned['ads_profile_id'],
-                    cleaned['marketplace_id'],
-                    cleaned['region'],
-                    cleaned['status'],
-                    cleaned['is_default'],
-                ))
-                new_id = cursor.lastrowid
-
-                # 如果设为默认，取消其他店铺的默认状态
-                if cleaned['is_default']:
-                    cursor.execute("""
-                        UPDATE amazon_shops SET is_default = 0 WHERE id != %s
-                    """, (new_id,))
-
-                conn.commit()
-                return ({
-                    "status": "success",
-                    "message": "创建成功",
-                    "data": {"id": new_id}
-                })
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 创建店铺异常: {type(e).__name__}")
-        return dict(status='error', message='创建店铺失败，请检查店铺配置'), 500
+        client = AmazonSpApiClient(**args, marketplace_id=row['marketplace_id'],
+                                   seller_id=row['seller_id'], region=row['region'])
+        result = client.get_listings_items(page_size=1)
+        if (not isinstance(result, dict) or result.get('errors') or not isinstance(result.get('items'), list)
+                or type(result.get('numberOfResults')) is not int or result['numberOfResults'] < 0):
+            raise ValueError()
+    except Exception as exc:
+        status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        if row.get('id') or status not in (400, 401, 403):
+            _record(row, True, exc)
+        if status in (400, 401, 403):
+            raise DomainError('无法读取该卖家站点的 Listing，请核对卖家 ID、应用组、刷新令牌及读取权限') from None
+        raise DomainError('亚马逊暂时无法完成访问检查，请稍后重试。未更改店铺配置', 424) from None
 
 
-def update_shop(read_json, actor, shop_id):
-    """
-    更新店铺信息
-    """
+def save(data, actor, shop_id=None, *, check_only=False):
+    with transaction() as cur:
+        old = _existing(repo.snapshot(cur, shop_id)) if shop_id is not None else {}
+        row = dict(old) if check_only else _prepare(data, old)
+        if check_only and not row['status']:
+            raise DomainError('已停用的店铺不能检查授权')
+        if not old and repo.duplicate(cur, row['seller_id'], row['marketplace_id']):
+            raise DomainError('该卖家和站点已存在，请在列表中编辑或重新启用', 409)
+        route_changed = old.get('proxy_ref') != row.get('proxy_ref')
+        if route_changed and (not current().admin or 'shops:credentials' not in active_codes(cur, actor)):
+            raise DomainError('没有配置店铺网络出口的权限', 403)
+        replace_token = row.get('sp_refresh_token') != old.get('sp_refresh_token')
+        verify = (check_only or not old or replace_token or route_changed
+                  or row['status'] > old['status'])
+        if verify:
+            group = _group(cur, row)
+            row['credential_group_id'] = group['id']
+    if verify:
+        _probe(row, group)
+    if replace_token:
+        row['sp_refresh_token'] = vault.seal(row['sp_refresh_token'], vault.token_scope(row, 'sp'))
     try:
-        data = read_json() or {}
-        errors, cleaned = _validate_shop_data(data, is_update=True)
-        if errors:
-            return ({"status": "error", "message": "参数校验失败", "errors": errors}), 400
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 检查店铺是否存在
-                cursor.execute("""SELECT id,is_default,credential_group_id,
-                                  (COALESCE(ads_refresh_token,'') <> '' OR COALESCE(ads_profile_id,'') <> '') AS has_ads
-                                  FROM amazon_shops WHERE id = %s FOR UPDATE""", (shop_id,))
-                existing = cursor.fetchone()
-                if not existing:
-                    return ({"status": "error", "message": "店铺不存在"}), 404
-                if 'is_default' not in data:
-                    cleaned['is_default'] = existing['is_default']
-                if existing['is_default'] != cleaned['is_default'] and not has_permission(
-                        actor['id'], 'shops:set_default'):
-                    return dict(status='error', message='无权更改默认店铺'), 403
-
-                group = cleaned['credential_group_id']
-                if group is not None and group != existing['credential_group_id']:
-                    if not binding_candidates(cursor, group):
-                        return dict(status='error', message='未找到启用的凭证组'), 400
-                    if not cleaned['sp_refresh_token']:
-                        return dict(status='error', message='更换凭证组时请提供新组的 SP 授权'), 400
-                    # 防止将旧应用的广告授权带到另一组，也不静默清空现有授权。
-                    if existing['has_ads'] and not (cleaned['ads_refresh_token'] and cleaned['ads_profile_id']):
-                        return dict(status='error', message='更换凭证组时请同时提供新组的广告授权和广告账户'), 400
-
-                # 检查 seller_id + marketplace_id 是否与其他店铺冲突
-                cursor.execute("""
-                    SELECT id FROM amazon_shops
-                    WHERE seller_id = %s AND marketplace_id = %s AND id != %s
-                    LIMIT 1
-                """, (cleaned['seller_id'], cleaned['marketplace_id'], shop_id))
-                if cursor.fetchone():
-                    return ({
-                        "status": "error",
-                        "message": "该 Seller ID 与 Marketplace ID 组合已被其他店铺使用"
-                    }), 409
-
-                cursor.execute("""
-                    UPDATE amazon_shops SET
-                        credential_group_id = COALESCE(%s, credential_group_id),
-                        shop_name = %s,
-                        seller_id = %s,
-                        sp_refresh_token = COALESCE(%s, sp_refresh_token),
-                        ads_refresh_token = COALESCE(%s, ads_refresh_token),
-                        ads_profile_id = COALESCE(%s, ads_profile_id),
-                        marketplace_id = %s,
-                        region = %s,
-                        status = COALESCE(%s, status),
-                        is_default = %s
-                    WHERE id = %s
-                """, (
-                    group,
-                    cleaned['shop_name'],
-                    cleaned['seller_id'],
-                    cleaned['sp_refresh_token'] or None,
-                    cleaned['ads_refresh_token'],
-                    cleaned['ads_profile_id'],
-                    cleaned['marketplace_id'],
-                    cleaned['region'],
-                    cleaned['status'] if 'status' in data else None,
-                    cleaned['is_default'],
-                    shop_id,
-                ))
-
-                # 如果设为默认，取消其他店铺的默认状态
-                if cleaned['is_default'] and not existing['is_default']:
-                    cursor.execute("""
-                        UPDATE amazon_shops SET is_default = 0 WHERE id != %s
-                    """, (shop_id,))
-
-                conn.commit()
-                return ({"status": "success", "message": "更新成功"})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 更新店铺异常: {type(e).__name__}")
-        return dict(status='error', message='更新店铺失败，请检查店铺配置'), 500
+        with transaction(write=True) as cur:
+            permissions = ['shops:edit' if old else 'shops:create']
+            set_default = row['is_default'] and not old.get('is_default')
+            if set_default:
+                permissions.append('shops:set_default')
+            if route_changed:
+                permissions.append('shops:credentials')
+            _require(cur, actor, *permissions)
+            rights = resolve(cur,actor)
+            if (set_default or route_changed or not old) and not rights.admin:
+                raise DomainError('仅管理员可更改全局店铺配置',403)
+            if old:
+                rights.require(shop_id)
+            if old and repo.snapshot(cur, shop_id, lock=True) != old:
+                raise DomainError('店铺信息已变化，请刷新后重试', 409)
+            if verify and group != _group(cur, row, lock=True):
+                raise DomainError('应用配置已更新，请重新检查', 409)
+            if not check_only:
+                if old:
+                    repo.update(cur, row)
+                else:
+                    shop_id = repo.insert(cur, row)
+                if set_default:
+                    repo.select_default(cur, shop_id)
+                if route_changed:
+                    repo.set_route(cur, shop_id, row.get('proxy_ref'), actor)
+    except IntegrityError as exc:
+        if exc.args[0] == 1062:
+            raise DomainError('该卖家和站点已存在，请刷新列表', 409) from None
+        raise
+    if verify:
+        _record(row, False)
+    return dict(id=shop_id, sp_checked=verify)
 
 
-def delete_shop(shop_id):
-    """
-    删除店铺（软删除：将 status 设为 0）
-    禁止删除默认店铺
-    """
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, is_default, shop_name FROM amazon_shops WHERE id = %s LIMIT 1
-                """, (shop_id,))
-                row = cursor.fetchone()
-                if not row:
-                    return ({"status": "error", "message": "店铺不存在"}), 404
-
-                if row['is_default']:
-                    return ({
-                        "status": "error",
-                        "message": "默认店铺不能删除，请先设置其他店铺为默认"
-                    }), 400
-
-                cursor.execute("""
-                    UPDATE amazon_shops SET status = 0, is_default = 0 WHERE id = %s
-                """, (shop_id,))
-                conn.commit()
-                return ({"status": "success", "message": "删除成功"})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 删除店铺异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
-
-
-def set_default_shop(shop_id):
-    """
-    设置默认店铺
-    """
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, status FROM amazon_shops WHERE id = %s LIMIT 1
-                """, (shop_id,))
-                row = cursor.fetchone()
-                if not row:
-                    return ({"status": "error", "message": "店铺不存在"}), 404
-
-                if not row['status']:
-                    return ({"status": "error", "message": "禁用的店铺不能设为默认"}), 400
-
-                cursor.execute("""
-                    UPDATE amazon_shops SET is_default = 0 WHERE id != %s
-                """, (shop_id,))
-                cursor.execute("""
-                    UPDATE amazon_shops SET is_default = 1 WHERE id = %s
-                """, (shop_id,))
-                conn.commit()
-                return ({"status": "success", "message": "设置默认店铺成功"})
-        finally:
-            conn.close()
-    except Exception as e:
-        print(f"[Shops] 设置默认店铺异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+def change_state(shop_id, actor, *, make_default):
+    with transaction(write=True) as cur:
+        _require(cur, actor, 'shops:set_default' if make_default else 'shops:delete')
+        rights = resolve(cur,actor)
+        rights.require(shop_id)
+        if make_default and not rights.admin:
+            raise DomainError('仅管理员可调整默认店铺',403)
+        row = _existing(repo.snapshot(cur, shop_id, lock=True))
+        if make_default:
+            if not row['status']:
+                raise DomainError('请先启用店铺')
+            repo.select_default(cur, shop_id)
+        else:
+            if row['is_default']:
+                raise DomainError('请先选择其他店铺作为默认店铺')
+            repo.disable(cur, shop_id)

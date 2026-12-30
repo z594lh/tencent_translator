@@ -12,6 +12,7 @@ import hashlib
 import re
 import uuid
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
+from services.permissions import shop_scope
 from core.database import get_db_connection
 from services.listing_performance.configuration import value as configured_value
 from services.listing_performance import ownership_repository as repo
@@ -119,7 +120,7 @@ def owner_valid(cursor, owner):
             raise DomainError('负责人不存在或已停用')
 
 
-def inspect(cursor, data, now, lock=False):
+def inspect(cursor, data, now, lock=False, *, automatic=False, actor=None):
     """解析命令data并返回附带归属/版本/站点信息的实际子SKU列表。
 
     校验店铺站点和交接日期，拒绝未取消的未来交接或无交接可取消。
@@ -132,6 +133,13 @@ def inspect(cursor, data, now, lock=False):
             if not cursor.fetchone():
                 raise DomainError('店铺不存在')
     owner_valid(cursor, data['owner_user_id'])
+    if not automatic:
+        viewer = shop_scope.resolve(cursor,actor)
+        owner = shop_scope.resolve(cursor,data['owner_user_id']) if data['owner_user_id'] else None
+        for item in data['items']:
+            viewer.require(item['shop_id'])
+            if owner and not owner.allows(item['shop_id']):
+                raise DomainError('目标负责人未获该店铺权限，请先分配店铺',403)
     items = repo.resolve(cursor, data['items'], data['expand_parents'])
     for item in items:
         config = market_config(item['marketplace_id'])
@@ -177,7 +185,7 @@ def preview(actor, payload):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            items = inspect(cursor, data, utc_now())
+            items = inspect(cursor, data, utc_now(),actor=actor)
         token = signer.dumps({'actor': actor, 'data': data, 'versions': fingerprint(items)})
         return {'preview_id': token, 'items': items, 'expires_in': 900, 'action': data['action']}
     finally:
@@ -223,7 +231,7 @@ def apply(actor, payload, action='assign'):
             if command['actor'] != actor or command['data']['action'] != action:
                 raise DomainError('预览用户或操作不匹配', 403)
             now = utc_now()
-            items = inspect(cursor, command['data'], now, lock=True)
+            items = inspect(cursor, command['data'], now, lock=True,actor=actor)
             if fingerprint(items) != command['versions']:
                 raise DomainError('预览后对象、时区或负责人已变化，请重新预览', 409)
             result = write_items(cursor, items, command['data'], actor, request_id, request_hash, now)
@@ -295,7 +303,7 @@ def ensure_ai_owner(cursor, shop_id, market, asin, owner, actor, now=None):
         return {'affected': 0, 'action': 'assign'}
     data = {'items': pending, 'action': 'assign', 'owner_user_id': owner, 'reason': f'AI托管开启/恢复：ASIN {asin}',
             'effective_date': default_date(now).isoformat(), 'effective_dates': {}, 'expand_parents': False}
-    actual = inspect(cursor, data, now, lock=True)
+    actual = inspect(cursor, data, now, lock=True,automatic=True)
     request_id = 'ai-ownership-' + uuid.uuid4().hex
     return write_items(cursor, actual, data, actor, request_id,
                        hashlib.sha256(json_data(data).encode()).hexdigest(), now)
@@ -308,7 +316,9 @@ def candidates():
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            return repo.candidates(cursor)
+            shops = shop_scope.candidate_shops(cursor)
+            return [dict(u,shop_ids=shops.get(u['id'],[])) for u in repo.candidates(cursor)
+                    if u['id'] in shops or u['account_type']=='ai']
     finally:
         conn.close()
 

@@ -1,4 +1,5 @@
 """广告位报表和竞价调整。"""
+from services.permissions.shop_scope import current as shop_scope
 import json
 from core.database import get_db_connection
 from services.shops.clients import get_ads_api_client
@@ -35,7 +36,7 @@ def list_placements(query_args):
     c0 = get_db_connection()
     try:
         with c0.cursor() as c:
-            c.execute("SELECT bidding FROM amazon_ads_campaigns WHERE campaign_id = %s", (campaign_id,))
+            c.execute("SELECT bidding FROM amazon_ads_campaigns WHERE campaign_id = %s AND " + shop_scope().condition("shop_id"), (campaign_id,))
             row = c.fetchone()
         if row and row.get("bidding"):
             b = row["bidding"]
@@ -54,6 +55,7 @@ def list_placements(query_args):
         where = ["report_type = 'spCampaignsPlacement'", "campaign_id = %s",
                  "report_date BETWEEN %s AND %s"]
         params = [campaign_id, start_date, end_date]
+        where.append(shop_scope().condition('shop_id'))
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
 
@@ -102,7 +104,7 @@ def update_placement_bid(json_body, campaign_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("SELECT bidding FROM amazon_ads_campaigns WHERE campaign_id = %s", (campaign_id,))
+            c.execute("SELECT bidding FROM amazon_ads_campaigns WHERE campaign_id = %s AND " + shop_scope().condition("shop_id"), (campaign_id,))
             row = c.fetchone()
     finally:
         conn.close()

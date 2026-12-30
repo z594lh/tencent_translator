@@ -1,4 +1,5 @@
 """报表生成记录查询。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.business_reports.filters import _to_json_serializable, _parse_pagination
 
@@ -16,7 +17,7 @@ def list_generation_logs(query_args):
 
         conn = get_db_connection()
         try:
-            where_clauses = []
+            where_clauses = [shop_scope().condition('shop_id')]
             params = []
             if report_type:
                 where_clauses.append("report_type = %s")

@@ -3,21 +3,7 @@ import json
 from core.database import get_db_connection
 
 
-# Amazon Store Identifiers。商品链接与排名采集必须使用同一站点。
-# https://developer-docs.amazon/sp-api/docs/store-identifiers
-_STORES = {
-    "na": {"ATVPDKIKX0DER":"com", "A2EUQ1WTGCTBG2":"ca", "A1AM78C64UM0Y8":"com.mx",
-           "A2Q3Y263D00KWC":"com.br"},
-    "eu": {"A1F83G8C2ARO7P":"co.uk", "A1PA6795UKMFR9":"de", "A1RKKUPIHCS9HS":"es",
-           "APJ6JRA9NG5V4":"it", "A13V1IB3VIYZZH":"fr", "A1C3SOZRARQ6R3":"pl",
-           "A2NODRKZP88ZB9":"se", "A28R8C7NBKEWEA":"ie", "AMEN7PMS3EDWL":"com.be",
-           "A1805IZSGTT6HS":"nl", "AE08WJ6YKNBMC":"co.za", "ARBP9OOSHTCHU":"eg",
-           "A33AVAJ2PDY3EV":"com.tr", "A17E79C6D8DWNP":"sa", "A2VIGQ35RCS4UG":"ae",
-           "A21TJRUUN4KGV":"in"},
-    "fe": {"A1VC38T7YXB528":"co.jp", "A19VAU5U5O7RUS":"sg", "A39IBJ37TRP1C6":"com.au"},
-}
-MARKETPLACE_DOMAINS = {key: 'www.amazon.' + suffix for group in _STORES.values() for key, suffix in group.items()}
-_REGION_BY_MARKETPLACE = {key: region for region, group in _STORES.items() for key in group}
+from services.shops.markets import MARKETPLACE_DOMAINS, REGION_BY_MARKETPLACE as _REGION_BY_MARKETPLACE
 
 
 def _get_sales_domain(marketplace_id):

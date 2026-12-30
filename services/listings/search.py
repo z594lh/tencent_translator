@@ -1,4 +1,5 @@
 """按店铺当前站点筛选刊登，先确定分页身份，再装载当前页详情。"""
+from services.permissions.shop_scope import current as shop_scope
 import json
 import re
 from datetime import datetime, timezone
@@ -14,7 +15,7 @@ from services.costing.listing_prices import attach_cost_prices
 
 
 def _conditions(shop, args):
-    where, params = ['l.is_deleted=0', 's.status=1'], []
+    where, params = ['l.is_deleted=0', 's.status=1', shop_scope().condition('l.shop_id')], []
     if shop is not None:
         where.append('l.shop_id=%s')
         params.append(shop)

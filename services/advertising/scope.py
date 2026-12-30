@@ -46,3 +46,38 @@ def context(shop_id, campaign_id, ad_group_id=None, scope=None):
                     scope=level, campaign=campaign)
     finally:
         conn.close()
+
+
+# 写入前核对真实父活动，避免外部接口拒绝前后写错本地实体或审计。
+_ENTITIES = {
+    'campaign_id': ('campaigns','campaign_id'), 'ad_group_id': ('ad_groups','ad_group_id'),
+    'target_id': ('targets','target_id'), 'keyword_id': ('keywords','keyword_id'),
+    'ad_id': ('product_ads','ad_id'),
+}
+
+
+def owns_entity(shop, key, identifier):
+    table,column = _ENTITIES[key]
+    with get_db_connection() as db, db.cursor() as cur:
+        cur.execute(f"""SELECT 1 FROM amazon_ads_{table} e JOIN amazon_ads_campaigns a
+            ON a.campaign_id=e.campaign_id JOIN amazon_shops s ON s.id=a.shop_id
+            WHERE a.shop_id=%s AND e.{column}=%s AND s.status=1 AND s.ads_profile_id=a.profile_id""",
+                    (shop,identifier))
+        return bool(cur.fetchone())
+
+
+def owns_groups(shop, pairs):
+    """批量创建前同时核对活动、组和本站广告档案。"""
+    try:
+        required = {(positive_id(c,'活动'),positive_id(g,'广告组')) for c,g in pairs}
+        shop = positive_id(shop,'店铺')
+    except NegativeError:
+        return False
+    if not required:
+        return False
+    with get_db_connection() as db, db.cursor() as cur:
+        cur.execute("""SELECT a.campaign_id,g.ad_group_id FROM amazon_ads_ad_groups g
+            JOIN amazon_ads_campaigns a ON a.campaign_id=g.campaign_id
+            JOIN amazon_shops s ON s.id=a.shop_id AND s.status=1 AND s.ads_profile_id=a.profile_id
+            WHERE a.shop_id=%s AND (a.campaign_id,g.ad_group_id) IN %s""",(shop, tuple(sorted(required))))
+        return {(int(r['campaign_id']),int(r['ad_group_id'])) for r in cur.fetchall()} == required

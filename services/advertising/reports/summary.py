@@ -1,4 +1,5 @@
 """广告汇总、日趋势与活动层次查询。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.advertising.reports.daily import generate_advertising_daily
 from services.business_reports.filters import _to_json_serializable, _parse_pagination, _get_shop_id_optional
@@ -30,6 +31,7 @@ def list_advertising_reports(query_args):
 
                 where_clauses = ["report_type = 'daily'"]
                 params = []
+                where_clauses.append(shop_scope().condition('shop_id'))
                 if shop_id is not None:
                     where_clauses.append("shop_id = %s"); params.append(shop_id)
                 if start_date:
@@ -79,6 +81,7 @@ def list_advertising_reports(query_args):
                 params = []
                 if report_type:
                     where_clauses.append("report_type = %s"); params.append(report_type)
+                where_clauses.append(shop_scope().condition('shop_id'))
                 if shop_id is not None:
                     where_clauses.append("shop_id = %s"); params.append(shop_id)
                 if start_date:
@@ -131,6 +134,7 @@ def advertising_summary(query_args):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'overall'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -185,6 +189,7 @@ def advertising_trend(query_args):
         try:
             where_clauses = ["report_type = 'daily'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -274,6 +279,7 @@ def advertising_daily_tree(query_args):
             # 1. 第一层（分页）
             where = ["report_type = 'daily'", "dimension_type = 'overall'"]
             params = []
+            where.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -315,6 +321,7 @@ def advertising_daily_tree(query_args):
             def _query_dimension(dimension_type, fields_extra="", group_cols="", join_extra=""):
                 w = [f"report_type='daily'", f"dimension_type='{dimension_type}'"]
                 p2 = []
+                w.append(shop_scope().condition('shop_id'))
                 if shop_id is not None:
                     w.append("shop_id = %s"); p2.append(shop_id)
                 if start_date:
@@ -379,6 +386,7 @@ def advertising_daily_tree(query_args):
                     LEFT JOIN products p ON p.seller_sku = r.sku AND p.status = 1
                     WHERE r.report_type='daily' AND r.dimension_type='asin'
                       AND r.asin != ''
+                      AND {shop_scope().condition('r.shop_id')}
                       {f"AND r.shop_id=%s" if shop_id is not None else ""}
                       {f"AND r.report_date>=%s" if start_date else ""}
                       {f"AND r.report_date<=%s" if end_date else ""}
@@ -432,6 +440,7 @@ def advertising_daily(query_args):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'overall'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -477,6 +486,7 @@ def advertising_daily_campaigns(query_args, date):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'campaign'", "report_date = %s"]
             params = [date]
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             where_sql = "WHERE " + " AND ".join(where_clauses)
@@ -510,6 +520,7 @@ def advertising_daily_ad_groups(query_args, date, campaign_id):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'ad_group'", "report_date = %s", "campaign_id = %s"]
             params = [date, campaign_id]
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             where_sql = "WHERE " + " AND ".join(where_clauses)
@@ -543,6 +554,7 @@ def advertising_daily_products(query_args, date, campaign_id, ad_group_id):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'asin'", "report_date = %s", "campaign_id = %s", "ad_group_id = %s"]
             params = [date, campaign_id, ad_group_id]
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             where_sql = "WHERE " + " AND ".join(where_clauses)

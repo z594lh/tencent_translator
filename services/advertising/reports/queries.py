@@ -1,4 +1,5 @@
 """搜索词、日报和实体关系查询。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.translation.keywords import enrich_rows as enrich_search_translations
 from services.advertising.metrics import _get_shop_id_optional, _parse_pagination, _parse_date_range, _compute_metrics, _map_entity_row
@@ -65,6 +66,7 @@ def list_search_terms(query_args):
     try:
         where = ["report_type = 'spSearchTerm'", "report_date BETWEEN %s AND %s"]
         params = [start_date, end_date]
+        where.append(shop_scope().condition('shop_id'))
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         if campaign_id:
@@ -184,6 +186,7 @@ def latest_report_date(query_args):
     try:
         where = []
         params = []
+        where.append(shop_scope().condition('shop_id'))
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         if report_type:
@@ -217,7 +220,7 @@ def get_daily_data(query_args):
             if entity_type == "target":
                 with conn.cursor() as c:
                     c.execute(
-                        "SELECT resolved_expression, campaign_id, ad_group_id FROM amazon_ads_targets WHERE target_id = %s",
+                        "SELECT resolved_expression, campaign_id, ad_group_id FROM amazon_ads_targets WHERE target_id = %s AND campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition("shop_id") + ")",
                         (entity_id,)
                     )
                     target = c.fetchone()
@@ -255,6 +258,7 @@ def get_daily_data(query_args):
             where = ["report_type = 'spCampaigns'", "report_date BETWEEN %s AND %s"]
             params = [start_date, end_date]
 
+        where.append(shop_scope().condition('shop_id'))
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         where_sql = "WHERE " + " AND ".join(where)
@@ -288,10 +292,10 @@ def structure_tree(query_args):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            where = ""
+            where = "WHERE " + shop_scope().condition("shop_id")
             params = []
             if shop_id:
-                where = "WHERE shop_id = %s"
+                where += " AND shop_id = %s"
                 params.append(shop_id)
 
             c.execute(f"SELECT * FROM amazon_ads_campaigns {where} ORDER BY name", params)

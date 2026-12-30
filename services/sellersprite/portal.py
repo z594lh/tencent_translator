@@ -3,6 +3,7 @@
 关键词专用入口：configured_candidates、config_list、关键词配置增改及keyword_data。
 session、ASIN/字段校验和config_identities为两类任务共用的门户工具；
 竞品配置/进度/商品快照由sellersprite_competitors.py独立实现，本文件不调用外部服务。"""
+from services.permissions.shop_scope import current as shop_scope
 import json
 import re
 from contextlib import contextmanager
@@ -61,7 +62,7 @@ def configured_candidates():
         result = {row['asin']: [] for row in items}
         if not result: return result
         cur.execute('''SELECT DISTINCT UPPER(TRIM(l.asin)) AS asin,l.shop_id,l.sku,l.marketplace_id
-            FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND s.status=1
+            FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND '''+shop_scope().condition('l.shop_id')+''' AND s.status=1
             WHERE l.is_deleted=0 AND l.marketplace_id=%s AND s.marketplace_id=%s
             AND UPPER(TRIM(l.asin)) IN (''' + ','.join(['%s']*len(result)) + ') ORDER BY l.shop_id,l.sku',
             (US,US,*result))
@@ -80,7 +81,7 @@ def config_identities(cur, rows):
     cur.execute('''SELECT UPPER(TRIM(l.asin)) AS asin,l.shop_id,l.sku,l.item_name,
         l.main_image_url AS image_url,s.shop_name,s.status AS shop_enabled,
         (SELECT p.product_name FROM products p WHERE BINARY p.seller_sku=BINARY l.sku ORDER BY p.id LIMIT 1) AS product_name
-        FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id
+        FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND '''+shop_scope().condition('l.shop_id')+'''
         AND BINARY s.marketplace_id=BINARY l.marketplace_id
         WHERE l.is_deleted=0 AND l.marketplace_id=%s AND UPPER(TRIM(l.asin)) IN ('''+placeholders+''')
         ORDER BY l.shop_id,l.sku,l.id''', (US, *asins))
@@ -110,7 +111,7 @@ def config_list(params):
     if len(search)>100: raise PortalError('搜索词过长')
     where, args = "c.marketplace='US'", []
     # 与批量身份补充采用相同美国站/未删除Listing口径，店铺停用不改变商品归属。
-    listing_match = '''FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id
+    listing_match = '''FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND '''+shop_scope().condition('l.shop_id')+'''
         AND BINARY s.marketplace_id=BINARY l.marketplace_id
         WHERE l.is_deleted=0 AND l.marketplace_id='ATVPDKIKX0DER'
         AND BINARY UPPER(TRIM(l.asin))=BINARY c.asin'''
@@ -200,7 +201,7 @@ def update_config(identifier, data, actor):
 def listing_context(cur, shop, sku):
     shop=integer(shop,'店铺编号')
     if not sku or len(sku)>255: raise PortalError('SKU无效')
-    cur.execute('''SELECT l.asin,l.marketplace_id FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id
+    cur.execute('''SELECT l.asin,l.marketplace_id FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND '''+shop_scope().condition('l.shop_id')+'''
         WHERE l.shop_id=%s AND BINARY l.sku=BINARY %s AND l.is_deleted=0
         AND BINARY l.marketplace_id=BINARY s.marketplace_id LIMIT 2''',(shop,sku))
     found=cur.fetchall()

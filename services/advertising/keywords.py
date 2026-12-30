@@ -1,4 +1,5 @@
 """关键词查询、竞价和导入。"""
+from services.permissions.shop_scope import current as shop_scope
 import io
 import csv
 import openpyxl
@@ -88,6 +89,8 @@ def list_keywords(query_args):
             else:
                 entity_where.append("e.state = %s"); params.append(state)
 
+        report_on.append(shop_scope().condition('r.shop_id'))
+        entity_where.append("e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition('shop_id') + ")")
         on_sql = " AND ".join(report_on)
         where_sql = ("WHERE " + " AND ".join(entity_where)) if entity_where else ""
 

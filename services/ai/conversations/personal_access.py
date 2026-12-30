@@ -6,10 +6,12 @@ from services.ai.workspace import access, products
 from core.validation import DomainError, positive_id
 
 
-def scope_filter(actor, codes):
-    predicate, args = access.predicate(actor, codes)
+def scope_filter(actor, codes, *, scope=None):
+    scope = scope or access.for_actor(actor)
+    predicate, args = access.predicate(actor, codes, scope=scope)
     # 只要会话中任何一项历史资料失去权限，整段历史和摘要一起隐藏。
-    shop_filter='' if 'ai_chat:view_all' in codes else 'NOT EXISTS (SELECT 1 FROM ai_chat_shops ss WHERE ss.conversation_id=c.id) AND '
+    shops = scope.condition('ss.shop_id') if 'ai_chat:view_all' in codes else '0=1'
+    shop_filter=f'NOT EXISTS (SELECT 1 FROM ai_chat_shops ss WHERE ss.conversation_id=c.id AND NOT ({shops})) AND '
     return shop_filter+"""c.owner_user_id=%s AND c.state<>'deleted' AND NOT EXISTS (
         SELECT 1 FROM ai_chat_products b LEFT JOIN amazon_listings l ON l.id=b.product_id AND l.is_deleted=0
         WHERE b.conversation_id=c.id AND (l.id IS NULL OR BINARY l.asin<>BINARY b.asin OR NOT (""" + predicate + ')))', [actor,*args]

@@ -1,4 +1,5 @@
 """广告账户、活动列表及活动设置。"""
+from services.permissions.shop_scope import current as shop_scope
 import json
 from core.database import get_db_connection
 from services.shops.clients import get_ads_api_client
@@ -11,12 +12,12 @@ def list_accounts():
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("""
+            c.execute(f"""
                 SELECT s.id AS shop_id, s.shop_name, s.marketplace_id, s.region,
                        cg.group_name
                 FROM amazon_shops s
                 LEFT JOIN amazon_credential_groups cg ON s.credential_group_id = cg.id
-                WHERE s.status = 1 AND s.ads_refresh_token IS NOT NULL AND s.ads_refresh_token != ''
+                WHERE {shop_scope().condition('s.id')} AND s.status = 1 AND s.ads_refresh_token IS NOT NULL AND s.ads_refresh_token != ''
                 ORDER BY cg.group_name, s.shop_name
             """)
             shops = c.fetchall()
@@ -122,6 +123,8 @@ def list_campaigns(query_args):
         if targeting_type:
             entity_where.append("e.targeting_type = %s"); params.append(targeting_type)
 
+        report_on.append(shop_scope().condition('r.shop_id'))
+        entity_where.append(shop_scope().condition('e.shop_id'))
         on_sql = " AND ".join(report_on)
         where_sql = ("WHERE " + " AND ".join(entity_where)) if entity_where else ""
 
@@ -210,7 +213,7 @@ def campaign_detail(campaign_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("SELECT * FROM amazon_ads_campaigns WHERE campaign_id = %s", (campaign_id,))
+            c.execute("SELECT * FROM amazon_ads_campaigns WHERE campaign_id = %s AND " + shop_scope().condition("shop_id"), (campaign_id,))
             row = c.fetchone()
         if not row:
             return ({"status": "error", "message": "活动不存在"}), 404

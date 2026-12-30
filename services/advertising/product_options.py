@@ -1,5 +1,6 @@
 """投放商品选择。"""
 from core.database import get_db_connection
+from services.permissions.shop_scope import current as shop_scope
 
 
 def option_ad_products(query_args):
@@ -11,7 +12,7 @@ def option_ad_products(query_args):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                where = ["advertised_asin != ''"]
+                where = ["r.advertised_asin != ''", shop_scope().condition("r.shop_id")]
                 params = []
                 if shop_id:
                     where.append("shop_id = %s"); params.append(shop_id)

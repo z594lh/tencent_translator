@@ -2,10 +2,11 @@
 from core.validation import DomainError
 from .assignments import transaction
 from .authority import Authority
+from .shop_scope import pause_revoked
 
 
 def save(actor, body, role_id=None):
-    fields = {'name', 'code', 'description', 'authority_level', 'status'}
+    fields = {'purpose', 'name', 'code', 'description', 'authority_level', 'status'}
     if not isinstance(body, dict) or not body or not body.keys() <= fields:
         raise DomainError('角色信息无效')
     values = dict(body)
@@ -27,6 +28,11 @@ def save(actor, body, role_id=None):
         if role_id is not None and not current:
             raise DomainError('角色不存在', 404)
         level = values.get('authority_level', current['authority_level'] if current else 3)
+        purpose = values.get('purpose', current['purpose'] if current else 'function')
+        if purpose not in ('shop','function') or (current and current['purpose'] != purpose):
+            raise DomainError('角色类型无效或不能更改')
+        if purpose == 'shop':
+            values['authority_level'] = level = 3
         if current and current['code'] == 'admin':
             if type(level) is not int or level != 1 or not status:
                 raise DomainError('管理员必须启用并保持 1 级', 403)
@@ -38,14 +44,16 @@ def save(actor, body, role_id=None):
             cur.execute('SELECT id FROM roles WHERE code=%s', (values['code'],))
             if cur.fetchone():
                 raise DomainError('角色标识已存在', 409)
-            cur.execute('INSERT INTO roles (name,code,description,status,authority_level) VALUES (%s,%s,%s,%s,%s)',
-                        (values['name'], values['code'], values.get('description', ''), status, level))
+            cur.execute('INSERT INTO roles (name,code,description,status,authority_level,purpose) VALUES (%s,%s,%s,%s,%s,%s)',
+                        (values['name'], values['code'], values.get('description', ''), status, level, purpose))
             return dict(values, id=cur.lastrowid)
         if values.pop('code', current['code']) != current['code']:
             raise DomainError('角色标识不可修改')
         if values:
             columns = ','.join(f'{key}=%s' for key in values)
             cur.execute('UPDATE roles SET ' + columns + ' WHERE id=%s', (*values.values(), role_id))
+        if purpose == 'shop' and not status:
+            pause_revoked(cur,role=role_id)
         return dict(values, id=role_id)
 
 
@@ -57,6 +65,9 @@ def remove(actor, role_id):
             raise DomainError('角色不存在', 404)
         if scope.roles[role_id]['code'] == 'admin':
             raise DomainError('管理员角色不可删除', 403)
+        cur.execute('DELETE FROM role_shops WHERE role_id=%s', (role_id,))
+        if scope.roles[role_id]['purpose']=='shop':
+            pause_revoked(cur,role=role_id)
         cur.execute('DELETE FROM role_permissions WHERE role_id=%s', (role_id,))
         cur.execute('DELETE FROM user_roles WHERE role_id=%s', (role_id,))
         cur.execute('DELETE FROM roles WHERE id=%s', (role_id,))

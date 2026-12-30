@@ -1,4 +1,5 @@
 """SKU 销售与历史趋势。"""
+from services.permissions.shop_scope import current as shop_scope
 from datetime import datetime, timedelta
 from decimal import Decimal
 from core.database import get_db_connection
@@ -55,6 +56,7 @@ def list_sku_sales(query_args):
             where_clauses = ["report_date = (SELECT MAX(report_date) FROM report_sku_sales AS sub WHERE sub.shop_id = report_sku_sales.shop_id AND sub.sku = report_sku_sales.sku)"]
             params = []
 
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s")
                 params.append(shop_id)
@@ -251,7 +253,7 @@ def sku_sales_trend(query_args):
                     currency = _marketplace_currency(shop.get('marketplace_id') or shop.get('region'))
                 else:
                     cursor.execute(
-                        "SELECT region, marketplace_id FROM amazon_shops WHERE status = 1 ORDER BY is_default DESC LIMIT 1")
+                        "SELECT region, marketplace_id FROM amazon_shops WHERE status = 1 AND " + shop_scope().condition("id") + " ORDER BY is_default DESC LIMIT 1")
                     default_shop = cursor.fetchone()
                     currency = _marketplace_currency(
                         (default_shop.get('marketplace_id') if default_shop else None) or
@@ -269,7 +271,7 @@ def sku_sales_trend(query_args):
                     start_d = end_d - timedelta(days=days - 1)
 
                 if shop_id is None:
-                    cursor.execute("""
+                    cursor.execute(f"""
                         SELECT report_date,
                                SUM(sales_qty) AS sales_qty,
                                SUM(sales_amount) AS sales_amount,
@@ -278,7 +280,7 @@ def sku_sales_trend(query_args):
                                SUM(ad_orders) AS ad_orders,
                                SUM(gross_profit) AS gross_profit
                         FROM sku_profit
-                        WHERE sku = %s
+                        WHERE {shop_scope().condition('shop_id')} AND sku = %s
                           AND report_date BETWEEN %s AND %s
                         GROUP BY report_date
                         ORDER BY report_date ASC
@@ -286,7 +288,7 @@ def sku_sales_trend(query_args):
                     rows = cursor.fetchall()
                     stock = 0
                     cursor.execute(
-                        "SELECT SUM(fulfillable_quantity) AS total FROM v_inventory_current WHERE seller_sku = %s",
+                        "SELECT SUM(fulfillable_quantity) AS total FROM v_inventory_current WHERE seller_sku = %s AND " + shop_scope().condition("shop_id"),
                         (sku,))
                     inv = cursor.fetchone()
                     if inv and inv['total']:

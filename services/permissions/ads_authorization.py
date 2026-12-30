@@ -4,7 +4,9 @@ import json
 import secrets
 
 from .assignments import transaction
-from .authority import effective
+from .shop_scope import resolve
+from .authority import active_codes
+from services.shops import vault
 
 
 def _digest(value):
@@ -12,34 +14,46 @@ def _digest(value):
 
 
 def _scope(shop):
-    keys = ('id', 'credential_group_id', 'seller_id', 'region', 'marketplace_id')
-    return _digest(json.dumps([shop[k] for k in keys], default=str))
+    keys = ('id', 'credential_group_id', 'seller_id', 'region', 'marketplace_id',
+            'ads_refresh_token', 'ads_profile_id', 'client_id', 'client_secret')
+    return _digest(json.dumps([shop.get(k) for k in keys], default=str))
 
 
-def issue(actor, shop, lifetime):
+def snapshot(actor, shop, credentials):
+    """绑定授权前的应用和广告配置，禁止延迟回调覆盖已更新的配置。"""
+    scope = _scope(dict(shop, client_id=credentials['client_id'], client_secret=credentials['client_secret']))
+    return dict(actor_id=actor, shop_id=shop['id'], shop_scope=scope)
+
+
+def issue(actor, shop, lifetime, credentials):
     state = secrets.token_urlsafe(32)
     with transaction() as cur:
         cur.execute('DELETE FROM ads_oauth_states WHERE expires_at<=UTC_TIMESTAMP() LIMIT 500')
         cur.execute('''INSERT INTO ads_oauth_states (state_hash,actor_id,shop_id,shop_scope,expires_at)
                        VALUES (%s,%s,%s,%s,TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP()))''',
-                    (_digest(state), actor, shop['id'], _scope(shop), lifetime))
+                    (_digest(state), actor, shop['id'], snapshot(actor, shop, credentials)['shop_scope'], lifetime))
     return state
 
 
 def _authorized(cur, entry, lock=False):
-    cur.execute('''SELECT s.id,s.shop_name,s.credential_group_id,s.seller_id,s.region,s.marketplace_id
+    if 'shops:edit' not in active_codes(cur, entry.get('actor_id'), lock=lock):
+        return None
+    if not resolve(cur,entry['actor_id']).allows(entry['shop_id']):
+        return None
+    cur.execute('''SELECT s.id,s.shop_name,s.credential_group_id,s.seller_id,s.region,s.marketplace_id,
+                          s.ads_refresh_token,s.ads_profile_id,TRIM(g.ads_client_id) AS client_id,
+                          TRIM(g.ads_client_secret) AS client_secret
                    FROM amazon_shops s
                    JOIN amazon_credential_groups g ON g.id=s.credential_group_id AND g.status=1
                    WHERE s.id=%s AND s.status=1
                      AND COALESCE(TRIM(g.ads_client_id),'') <> ''
                      AND COALESCE(TRIM(g.ads_client_secret),'') <> '' ''' + (' FOR UPDATE' if lock else ''), (entry['shop_id'],))
     shop = cur.fetchone()
+    if shop:
+        shop['client_secret'] = vault.reveal(shop['client_secret'], vault.app_scope(shop['credential_group_id'], 'ads'))
     if not shop or _scope(shop) != entry['shop_scope']:
         return None
-    cur.execute("SELECT id FROM users WHERE id=%s AND status=1 AND account_type='human'", (entry['actor_id'],))
-    if cur.fetchone() and any(p['code'] == 'shops:edit' for p in effective(cur, entry['actor_id'])):
-        return shop
-    return None
+    return shop
 
 
 def consume(state):
@@ -57,21 +71,15 @@ def consume(state):
             return entry, shop
 
 
-def save_token(entry, token, profile_id=None):
+def save_token(entry, token, profile_id):
+    if not token or not profile_id:
+        return False
     with transaction() as cur:
         # 外部请求期间不占数据库锁。提交前与委派变更按相同顺序串行。
-        cur.execute('SELECT id FROM roles ORDER BY id FOR UPDATE')
-        cur.fetchall()
-        if not _authorized(cur, entry, lock=True):
+        shop = _authorized(cur, entry, lock=True)
+        if not shop:
             return False
-        if profile_id is None:
-            cur.execute('UPDATE amazon_shops SET ads_refresh_token=%s WHERE id=%s', (token, entry['shop_id']))
-        else:
-            # 自动匹配前可能发生重新授权，不能覆盖其他授权的账户。
-            cur.execute('''UPDATE amazon_shops SET ads_profile_id=%s
-                           WHERE id=%s AND BINARY ads_refresh_token=%s''', (profile_id, entry['shop_id'], token))
-            if not cur.rowcount:
-                cur.execute('''SELECT id FROM amazon_shops WHERE id=%s AND BINARY ads_refresh_token=%s
-                               AND ads_profile_id=%s''', (entry['shop_id'], token, profile_id))
-                return bool(cur.fetchone())
+        token = vault.seal(token, vault.token_scope(shop, 'ads'))
+        cur.execute('''UPDATE amazon_shops SET ads_refresh_token=%s, ads_profile_id=%s
+                       WHERE id=%s''', (token, profile_id, entry['shop_id']))
         return True

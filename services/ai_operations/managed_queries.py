@@ -1,4 +1,5 @@
 """托管商品目录及最近优化详情。"""
+from services.permissions.shop_scope import current as shop_scope
 from services.ai import database
 from services.ai.providers import registry as models
 from core.validation import DomainError, positive_id
@@ -10,7 +11,7 @@ def listing(params):
     page=positive_id(params.get('page',1),'页码')
     if page>100000:raise DomainError('页码过大')
     keyword=str(params.get('keyword','')).strip()[:100]
-    where,args='1=1',[]
+    where,args=shop_scope().condition('m.shop_id'),[]
     if params.get('shop_id'):
         where+=' AND m.shop_id=%s';args.append(positive_id(params['shop_id'],'店铺'))
     if params.get('enabled') in ('1','0'):

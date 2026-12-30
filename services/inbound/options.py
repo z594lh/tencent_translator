@@ -1,4 +1,5 @@
 """仓库、货件和入库计划选项。"""
+from services.permissions.shop_scope import current as shop_scope
 from services.inbound.shipping import VALID, UNAMBIGUOUS
 from core.database import get_db_connection
 
@@ -13,12 +14,12 @@ def option_amazon_warehouses(query_args):
         try:
             with conn.cursor() as cursor:
                 if shop_id == 'all':
-                    cursor.execute("""
+                    cursor.execute(f"""
                         SELECT DISTINCT s.destination_warehouse_id warehouse_id
                         FROM amazon_inbound_shipments s
                         JOIN amazon_inbound_plans p USING(shop_id,inbound_plan_id)
                         JOIN amazon_shops a ON a.id=s.shop_id AND a.status=1 AND BINARY a.marketplace_id=p.marketplace_id
-                        WHERE s.destination_warehouse_id<>'' ORDER BY warehouse_id
+                        WHERE {shop_scope().condition('s.shop_id')} AND s.destination_warehouse_id<>'' ORDER BY warehouse_id
                     """)
                     return {"status": "success", "data": cursor.fetchall()}
                 cursor.execute("""
@@ -42,7 +43,7 @@ def option_amazon_shipments():
                            s.name shipment_name,s.status shipment_status,
                            s.destination_warehouse_id destination_fulfillment_center_id
                     FROM amazon_inbound_shipments s JOIN amazon_inbound_plans p USING(shop_id,inbound_plan_id)
-                    WHERE {VALID} AND {UNAMBIGUOUS}
+                    WHERE {shop_scope().condition('s.shop_id')} AND {VALID} AND {UNAMBIGUOUS}
                     ORDER BY p.created_at DESC,s.shipment_confirmation_id
                 """)
                 return ({"status": "success", "data": cursor.fetchall()})

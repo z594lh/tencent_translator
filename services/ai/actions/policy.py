@@ -126,6 +126,7 @@ def guard(plan,action,proof):
     actor=proof['initiated_by']['id']
     if not human and (not daily or action.get('approval','auto')!='auto'):
         raise DomainError('此项必须先由人工确认',403)
+    access.for_actor(actor).require(plan['dataset']['content']['identity']['id'])
     codes=access.authorize(actor,'ai_chat:execute' if human else 'ai_operations:manage')
     why=invalid(action,snapshot()['rules'],daily,codes if human else None)
     if why:raise DomainError(why,403)

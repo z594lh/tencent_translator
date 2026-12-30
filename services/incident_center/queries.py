@@ -1,7 +1,8 @@
-"""跨店系统权限的异常列表。以北京时间显示，数据库和过滤边界均用 UTC。"""
+"""按店铺授权筛选的异常列表。以北京时间显示，数据库和过滤边界均用 UTC。"""
 from datetime import datetime, timedelta
 import json
 from core.database import transaction
+from services.permissions.shop_scope import current as shop_scope
 
 FIELDS = """i.id,i.module,i.code,i.title,i.severity,i.shop_id,i.marketplace,i.state,
     i.hits,i.version,i.first_seen,i.last_seen,i.closed_at,s.shop_name,
@@ -18,7 +19,7 @@ def display(row):
 
 
 def search(filters, offset, limit):
-    where = ['1=1']
+    where = [shop_scope().condition('i.shop_id')]
     params = []
     for field in ('shop_id','severity','module'):
         if filters.get(field) is not None:
@@ -57,15 +58,15 @@ def search(filters, offset, limit):
         cur.execute('SELECT '+FIELDS+SOURCE+'WHERE '+' AND '.join(where)+"""
             ORDER BY i.last_seen DESC,i.id DESC LIMIT %s OFFSET %s""",[*params,limit,offset])
         rows = [display(r) for r in cur.fetchall()]
-        cur.execute('SELECT DISTINCT module FROM system_incidents ORDER BY module')
+        cur.execute('SELECT DISTINCT module FROM system_incidents WHERE '+shop_scope().condition('shop_id')+' ORDER BY module')
         modules = [r['module'] for r in cur.fetchall()]
-        cur.execute("""SELECT s.id,s.shop_name FROM amazon_shops s ORDER BY s.id""")
+        cur.execute('SELECT s.id,s.shop_name FROM amazon_shops s WHERE '+shop_scope().condition('s.id')+' ORDER BY s.id')
         return dict(stats=stats,total=total,rows=rows,modules=modules,shops=list(cur.fetchall()))
 
 
 def detail(iid, offset, limit, log_offset):
     with transaction() as cur:
-        cur.execute('SELECT '+FIELDS+SOURCE+'WHERE i.id=%s',(iid,))
+        cur.execute('SELECT '+FIELDS+SOURCE+'WHERE i.id=%s AND '+shop_scope().condition('i.shop_id'),(iid,))
         item = cur.fetchone()
         if not item:
             return None

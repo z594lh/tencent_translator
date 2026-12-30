@@ -2,6 +2,7 @@
 import json
 from datetime import timedelta
 from services.ai.core.codec import digest
+from services.ai.workspace.access import session_visibility
 from .pricing import tariff, split, quote
 
 FIELDS=('provider','requested_model','policy_version','prompt_tokens','completion_tokens',
@@ -24,6 +25,8 @@ def read(cur,versions,start=None,end=None):
     def bounds(alias):
         return (' AND '+alias+'.created_at>=%s' if start else '')+(' AND '+alias+'.created_at<%s' if end else '')
     args=tuple(x for x in (start,end) if x)*3
+    visible = session_visibility()
+    scope = '' if visible == '1=1' else ' WHERE EXISTS (SELECT 1 FROM ai_conversations c WHERE c.id=q.conversation_id AND '+visible+')'
     cur.execute("""SELECT q.*,e.policy_version extra_version,e.usage_hash,e.amount extra_amount,e.currency extra_currency
       FROM (
         SELECT CONCAT('request:',r.id) source_key,r.created_at,r.conversation_id,r.task_id,r.round_no,
@@ -47,7 +50,7 @@ def read(cur,versions,start=None,end=None):
               'summary',NULL,s.status,"""+columns('s.usage_json')+"""
           FROM ai_chat_summaries s LEFT JOIN ai_tasks t ON t.id=s.task_id
           WHERE NOT EXISTS (SELECT 1 FROM ai_model_requests r WHERE r.summary_id=s.id) """+bounds('s')+"""
-      ) q LEFT JOIN ai_usage_estimates e ON e.source_key=q.source_key ORDER BY q.created_at DESC,q.source_key DESC""",args)
+      ) q LEFT JOIN ai_usage_estimates e ON e.source_key=q.source_key """+scope+""" ORDER BY q.created_at DESC,q.source_key DESC""",args)
     for row in cur.fetchall():
         values={k:json.loads(row[k]) if isinstance(row[k],str) else row[k] for k in FIELDS if row[k] is not None}
         if values.get('billable') is False:

@@ -29,6 +29,7 @@ def read(actor, pid, source):
     if not daily:
         personal_access.require(actor,origin['conversation_id'])
     plan,task,session,target=confirmations.source(pid,daily)
+    access.for_actor(actor).require(target['shop_id'])
     if not daily:
         if session['owner_user_id']!=actor:
             raise DomainError('无法读取他人方案',403)

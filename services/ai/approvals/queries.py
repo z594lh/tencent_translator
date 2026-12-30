@@ -11,6 +11,7 @@ from services.ai.plans import platform_operations
 from services.ai.tasks import schedule
 from services.ai.workspace import access, products
 from core.validation import DomainError
+from services.permissions.shop_scope import resolve
 from . import rules
 
 STATES = ('pending','running','executed','rejected','invalid','exception','all')
@@ -30,11 +31,12 @@ def period(params, now):
 
 
 def candidates(cur, actor, codes, begin, end, now, badge):
+    shops = resolve(cur,actor)
     sources=[]
     args=[]
     if 'ai_chat:use' in codes:
-        where,values=personal_access.scope_filter(actor,codes)
-        valid,scope=access.predicate(actor,codes)
+        where,values=personal_access.scope_filter(actor,codes,scope=shops)
+        valid,scope=access.predicate(actor,codes,scope=shops)
         sources.append("""(t.task_type='chat' AND t.chat_mode='proposal' AND t.id=p.task_id
             AND t.actor_id=c.owner_user_id AND """+where+' AND '+valid+')')
         args.extend([*values,*scope])
@@ -66,7 +68,7 @@ def candidates(cur, actor, codes, begin, end, now, badge):
         LEFT JOIN ai_operation_managed_asins m ON m.id=t.managed_id AND m.shop_id=p.shop_id
           AND BINARY m.asin=BINARY p.asin AND BINARY m.marketplace_id=BINARY p.marketplace_id
         LEFT JOIN ai_operation_daily_runs r ON r.id=t.run_id
-        WHERE p.status='ready' AND p.runtime_mode='real' AND """+products.VALID+"""
+        WHERE """+shops.condition('p.shop_id')+""" AND p.status='ready'  AND p.runtime_mode='real' AND """+products.VALID+"""
         AND ("""+' OR '.join(sources)+""") AND ("""+window+""")
         AND NOT EXISTS (SELECT 1 FROM amazon_listings other WHERE other.shop_id=l.shop_id AND other.asin=BINARY l.asin
               AND BINARY other.marketplace_id=BINARY l.marketplace_id

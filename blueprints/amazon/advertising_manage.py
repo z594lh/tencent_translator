@@ -18,6 +18,7 @@ import time
 import requests
 from flask import Blueprint, request, jsonify, g
 
+from services.advertising.scope import owns_entity, owns_groups
 from services.advertising import negatives as ads_negatives
 from services.advertising.history import service as ads_history
 from services.advertising.creation import service as ads_creation
@@ -64,6 +65,29 @@ def _check_cpc_access():
     }
     if not read_only and 'cpc:manage' not in codes:
         return jsonify(status='error', message='当前仅可查看广告，修改与同步需要 CPC 广告管理权限'), 403
+    action = request.endpoint.split('.')[-1]
+    if action in ('create_keywords','upload_keywords','keyword_bid_recommendations','create_targets'):
+        body = request.form if action == 'upload_keywords' else request.get_json(silent=True)
+        if not isinstance(body,dict):
+            return jsonify(status='error',message='广告参数无效'),400
+        if action == 'create_targets':
+            rows = body.get('targets')
+            if not isinstance(rows,list) or not all(isinstance(r,dict) for r in rows):
+                return jsonify(status='error',message='投放列表无效'),400
+            pairs = [(r.get('campaignId'),r.get('adGroupId')) for r in rows]
+        else:
+            pairs = [(body.get('campaign_id'),body.get('ad_group_id'))]
+        if not owns_groups(body.get('shop_id'),pairs):
+            return jsonify(status='error',message='广告组与店铺或活动不匹配，请刷新后重试'),403
+    if action in {
+            'update_campaign','update_placement_bid','update_ad_group','update_keyword','update_target','update_product_ad'}:
+        body = request.get_json(silent=True)
+        if not isinstance(body,dict) or not body.get('shop_id'):
+            return jsonify(status='error',message='请指定店铺'),400
+        for key, identifier in request.view_args.items():
+            if not owns_entity(body['shop_id'],key,identifier):
+                return jsonify(status='error',message='广告实体与店铺不匹配，请刷新后重试'),403
+
 
 
 # =================================================================

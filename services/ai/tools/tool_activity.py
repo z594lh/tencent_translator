@@ -1,5 +1,6 @@
 """工具逐轮阅读投影和只读使用统计；兼容MySQL5.7，不读写模型长期记忆。"""
 from services.ai import database
+from services.permissions.shop_scope import current as shop_scope
 import json
 from collections import Counter,defaultdict
 from datetime import timezone
@@ -168,6 +169,7 @@ def statistics(params):
     except (TypeError,ValueError):raise DomainError('请选择7/14/30/90天',422) from None
     if days not in (7,14,30,90):raise DomainError('请选择7/14/30/90天',422)
     where="c.owner_user_id IS NULL AND c.state='active' AND m.created_at>=DATE_SUB(UTC_TIMESTAMP(3),INTERVAL %s DAY) AND m.event_type IN ('model_request','model_response','data_response') AND JSON_UNQUOTE(JSON_EXTRACT(m.payload_json,'$.engine'))='native-tools-v1'"
+    where += ' AND ' + shop_scope().condition('c.shop_id')
     values=[days]
     if params.get('shop_id'):where+=' AND c.shop_id=%s';values.append(positive_id(params['shop_id'],'店铺'))
     rows,more=load(where,values,MAX_EVENTS);by_job=defaultdict(list)

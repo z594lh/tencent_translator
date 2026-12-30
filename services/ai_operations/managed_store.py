@@ -3,6 +3,7 @@
 开启/恢复交接遵循固定北京时间15:00：2026-10-26 14:00→27日，15:00→28日。
 暂停仅停止任务，负责人不自动退回；需要人工在分配页明确交接。
 """
+from services.permissions.shop_scope import current as shop_scope, resolve
 from services.ai import database
 from services.ai.tasks import chat_tasks
 from datetime import timezone
@@ -21,6 +22,7 @@ def target(cur, managed_id, lock=False):
     cur.execute('SELECT * FROM ai_operation_managed_asins WHERE id=%s'+(' FOR UPDATE' if lock else ''), (managed_id,))
     row = cur.fetchone()
     if not row:raise DomainError('托管ASIN不存在', 404)
+    shop_scope().require(row["shop_id"])
     return row
 
 
@@ -88,6 +90,7 @@ def set_enabled(managed_id, body, actor=None):
 
 def bind_owner(cur, managed, ai, actor):
     """在已锁店铺的配置事务内绑定AI及全部子SKU，任何交接冲突都回滚配置。"""
+    resolve(cur,actor).require(managed["shop_id"])
     initiator=operator_accounts.get_user(cur,actor)
     if initiator['account_type']!='human':raise DomainError('开启托管需要实际人工操作人员',403)
     ownership_service.ensure_ai_owner(cur,managed['shop_id'],managed['marketplace_id'],managed['asin'],ai['id'],actor)
@@ -116,7 +119,7 @@ def ownership_summary(cur, managed, products):
 def enabled_targets():
     """读取参与每日任务的配置编号，超上限明确拒绝。"""
     with database.transaction() as cur:
-        cur.execute('SELECT id FROM ai_operation_managed_asins WHERE enabled=1 ORDER BY id LIMIT 1001')
+        cur.execute('SELECT id FROM ai_operation_managed_asins WHERE enabled=1 AND '+shop_scope().condition('shop_id')+' ORDER BY id LIMIT 1001')
         rows=cur.fetchall()
         if len(rows)>1000:raise DomainError('本轮启用托管超过1000个，请分批运行',422)
         return [str(r['id']) for r in rows]
@@ -158,4 +161,5 @@ def get_run(run_id):
         cur.execute('SELECT * FROM ai_operation_daily_runs WHERE id=%s',(positive_id(run_id,'优化记录'),))
         row=cur.fetchone()
         if not row:raise DomainError('优化记录不存在',404)
+        target(cur,row["managed_id"])
         return serialize_run(row)

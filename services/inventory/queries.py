@@ -1,4 +1,5 @@
 """库存工作台。先筛选并全局排序，分页后再返回展示字段。"""
+from services.permissions.shop_scope import current as shop_scope
 from collections import Counter
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
@@ -209,7 +210,7 @@ def analysis(cur,sid,args,inventory):
     else:
         # 新店或换绑后尚无首批库存也要检查同步状态，避免汇总少算一家店而没有提示。
         cur.execute("SELECT shop_id FROM v_inventory_accounts WHERE status=1 ORDER BY shop_id")
-        shops = [r['shop_id'] for r in cur.fetchall()]
+        shops = [r['shop_id'] for r in cur.fetchall() if shop_scope().allows(r['shop_id'])]
     rows,stale = [],[]
     for shop in shops:
         account = repository.account(cur,shop)

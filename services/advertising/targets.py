@@ -1,4 +1,5 @@
 """商品定向与自动投放。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.advertising import display as ads_display
 from services.shops.clients import get_ads_api_client
@@ -34,7 +35,11 @@ def _query_entity_with_report(query_args, entity_table, entity_join_col, entity_
             join_where = (join_where + " " if join_where else "") + "AND e.shop_id = r.shop_id"
 
     # WHERE 子句条件（实体相关）
-    where_clauses = []
+    on_clauses.append(shop_scope().condition("r.shop_id"))
+    where_clauses = ["e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition("shop_id") + ")"]
+    if shop_id:
+        where_clauses.append("e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE shop_id=%s)")
+        params.append(shop_id)
 
     if campaign_id:
         where_clauses.append("e.campaign_id = %s")

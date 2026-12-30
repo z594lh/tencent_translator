@@ -1,6 +1,7 @@
 """共享商品执行人和托管指导身份校验。"""
 from services.ai import database
 from services.permissions import operators as operator_accounts
+from services.permissions.shop_scope import resolve
 from core.validation import DomainError
 from services.listing_performance.common import identity
 from core.time import utc_now
@@ -14,6 +15,7 @@ def execution_identity(managed):
     if not managed.get('executor_user_id'):
         raise DomainError('旧托管尚未绑定AI，请点击同步AI归属后运行',409)
     with database.transaction() as cur:
+        resolve(cur,managed['actor_id']).require(managed['shop_id'])
         ai=operator_accounts.read_ai(cur,managed['executor_user_id'])
         cur.execute('''SELECT sku FROM amazon_listings WHERE shop_id=%s AND marketplace_id=%s AND BINARY asin=BINARY %s
             AND is_deleted=0 AND COALESCE(LOWER(parentage_level),'')<>'parent' LIMIT 201''',
@@ -46,12 +48,14 @@ def summary_session(job,session,target):
         assignment=cur.fetchone()
         if assignment:owner(cur,assignment)
     if not assignment:raise DomainError('托管授权已变化',409)
+    access.for_actor(assignment['actor_id']).require(session['shop_id'])
     access.authorize(assignment['actor_id'],'ai_operations:manage')
     return session
 
 
 def target(task,session,managed):
     """每轮收费及写入记忆前复核账号、发言权限和商品，不接受旧的共享聊天作业。"""
+    access.for_actor(task['actor_id']).require(managed['shop_id'])
     access.authorize(task['actor_id'],'ai_operations:manage')
     if (task['chat_mode']!='discussion' or task['product_scope']!=task['scope_key']
             or not managed['enabled'] or managed['id']!=task['managed_id']):

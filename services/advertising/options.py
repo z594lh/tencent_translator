@@ -1,4 +1,5 @@
 """活动、广告组及广告商品选项。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 
 
@@ -18,10 +19,10 @@ def option_ad_campaigns(query_args):
                         ORDER BY campaign_name
                     """, (shop_id,))
                 else:
-                    cursor.execute("""
+                    cursor.execute(f"""
                         SELECT DISTINCT campaign_id, MAX(campaign_name) AS campaign_name
                         FROM amazon_ads_raw_reports
-                        WHERE campaign_id != ''
+                        WHERE {shop_scope().condition('shop_id')} AND campaign_id != ''
                         GROUP BY campaign_id
                         ORDER BY campaign_name
                     """)
@@ -42,6 +43,7 @@ def option_ad_groups(query_args):
             with conn.cursor() as cursor:
                 where = ["ad_group_id != ''"]
                 params = []
+                where.append(shop_scope().condition('shop_id'))
                 if shop_id:
                     where.append("shop_id = %s")
                     params.append(shop_id)
@@ -73,6 +75,7 @@ def option_ad_asins(query_args):
             with conn.cursor() as cursor:
                 where = ["advertised_asin != ''"]
                 params = []
+                where.append(shop_scope().condition('shop_id'))
                 if shop_id:
                     where.append("shop_id = %s")
                     params.append(shop_id)

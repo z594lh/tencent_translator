@@ -1,4 +1,5 @@
 """广告商品及投放状态。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.shops.clients import get_ads_api_client
 from services.advertising.metrics import _get_shop_id_optional, _parse_pagination, _parse_date_range, _compute_metrics
@@ -67,7 +68,8 @@ def list_product_ads(query_args):
             join_where += " AND r.shop_id = %s"; params.append(shop_id)
 
         # 实体条件放 WHERE 子句
-        entity_where = []
+        join_where += " AND " + shop_scope().condition("r.shop_id")
+        entity_where = ["e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition("shop_id") + ")"]
         if shop_id:
             entity_where.append("e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE shop_id = %s)")
             params.append(shop_id)
@@ -88,7 +90,7 @@ def list_product_ads(query_args):
 
         base_from = f"""FROM amazon_ads_product_ads e
                  LEFT JOIN amazon_ads_raw_reports r ON {join_where}
-                 LEFT JOIN amazon_listings l ON l.asin = e.asin COLLATE utf8mb4_unicode_ci
+                 LEFT JOIN amazon_listings l ON l.shop_id=(SELECT shop_id FROM amazon_ads_campaigns WHERE campaign_id=e.campaign_id) AND l.asin = e.asin COLLATE utf8mb4_unicode_ci
                  {where_sql}"""
         base_group = "GROUP BY e.ad_id"
 

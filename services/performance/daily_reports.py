@@ -4,6 +4,7 @@
 写入只允许登录人本人。当前负责SKU可含接手前经营数据，与个人绩效历史归属无关。
 日报使用短事务、店铺锁及版本检查；历史读取不依赖当前SKU是否已转交。
 """
+from services.permissions.shop_scope import current as shop_scope
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -43,6 +44,7 @@ def scope(params):
     market = sku_analysis.text_input(params.get('marketplace_id'), 'marketplace_id', 32)
     if not market:
         raise DomainError('请选择站点')
+    shop_scope().require(shop)
     return shop, market
 
 
@@ -411,7 +413,7 @@ def configuration(actor, can_all, can_write, can_delete=False):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            cursor.execute('SELECT id,shop_name,marketplace_id,status FROM amazon_shops ORDER BY status DESC,id')
+            cursor.execute('SELECT id,shop_name,marketplace_id,status FROM amazon_shops WHERE '+shop_scope().condition('id')+' ORDER BY status DESC,id')
             shops = cursor.fetchall()
             users = []
             if can_all:

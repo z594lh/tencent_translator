@@ -1,4 +1,5 @@
 """关键词反查只读查询：工具页ASIN选项、关键词筛选和已导入快照，不发起采集。"""
+from services.permissions.shop_scope import current as shop_scope
 import json
 import re
 from decimal import Decimal, InvalidOperation
@@ -105,7 +106,7 @@ def asin_options(params):
         raise portal.PortalError('ASIN搜索最多100字')
     shop=params.get('shop_id')
     shop=portal.integer(shop,'店铺编号') if shop not in (None,'') else None
-    where='''l.is_deleted=0 AND l.marketplace_id=%s AND s.status=1
+    where=shop_scope().condition('l.shop_id')+''' AND l.is_deleted=0 AND l.marketplace_id=%s AND s.status=1
         AND BINARY l.marketplace_id=BINARY s.marketplace_id
         AND TRIM(l.asin) REGEXP '^[A-Za-z0-9]{10}$' '''
     args=[portal.US]
@@ -116,7 +117,7 @@ def asin_options(params):
             (SELECT 1 FROM products p WHERE BINARY p.seller_sku=BINARY l.sku AND p.product_name LIKE %s))'''
         args+=['%'+search+'%']*4
     with portal.session() as cur:
-        cur.execute('SELECT id,shop_name FROM amazon_shops WHERE status=1 AND marketplace_id=%s ORDER BY id',(portal.US,))
+        cur.execute('SELECT id,shop_name FROM amazon_shops WHERE '+shop_scope().condition('id')+' AND status=1 AND marketplace_id=%s ORDER BY id',(portal.US,))
         shops=cur.fetchall()
         cur.execute('''SELECT DISTINCT UPPER(TRIM(l.asin)) AS asin FROM amazon_listings l
             JOIN amazon_shops s ON s.id=l.shop_id WHERE '''+where+' ORDER BY asin LIMIT 51 OFFSET %s',args+[(page-1)*50])

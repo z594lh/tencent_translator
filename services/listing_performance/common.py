@@ -5,6 +5,7 @@
 本模块时间约定：业务日按站点时区解释，落库时间使用无tzinfo的UTC；
 day_bounds返回左闭右开区间，不能把订单源固定UTC-7存储时间直接当UTC。
 """
+from services.permissions.shop_scope import current as shop_scope
 import hashlib
 import json
 from datetime import date, datetime, timedelta
@@ -49,6 +50,7 @@ def validate_shop(cursor, shop, market):
     归属写操作由ownership_service自行锁定店铺，此处不锁定、不触发生成。
     调用方持有连接/事务，本函数不提交、不创建店铺，也不校验用户权限。
     """
+    shop_scope().require(shop)
     cursor.execute('SELECT id,marketplace_id FROM amazon_shops WHERE id=%s AND status=1', (shop,))
     row = cursor.fetchone()
     if not row or row['marketplace_id'] != market:

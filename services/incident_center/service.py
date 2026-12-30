@@ -1,6 +1,7 @@
 """管理动作只涉及异常状态，不重新调用原业务。"""
 from datetime import datetime, timedelta
 from core.database import transaction
+from services.permissions.shop_scope import current as shop_scope
 from core.exceptions import STATES, LEVELS
 from . import queries, repository
 
@@ -42,7 +43,7 @@ def change(iid, body, actor):
     if state not in STATES or type(version)!=int or not isinstance(note,str) or len(note)>300:
         raise ValueError
     with transaction(write=True) as cur:
-        cur.execute('SELECT id,state,version FROM system_incidents WHERE id=%s FOR UPDATE',(iid,))
+        cur.execute('SELECT id,state,version FROM system_incidents WHERE id=%s AND '+shop_scope().condition('shop_id')+' FOR UPDATE',(iid,))
         row = cur.fetchone()
         if not row:
             return 404

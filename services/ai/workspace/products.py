@@ -1,4 +1,5 @@
 """Listing解析为AI商品范围；不新增托管、不修改负责人，不返回账户密钥。"""
+from services.permissions.shop_scope import current as shop_scope
 from services.ai import database
 from services.ai.conversations import conversation_store
 from core.validation import DomainError, positive_id
@@ -25,6 +26,7 @@ def finish(cur,row):
 
 
 def resolve(shop,asin):
+    shop_scope().require(shop)
     with database.transaction() as cur:
         cur.execute(SELECT+' AND l.shop_id=%s AND BINARY l.asin=BINARY %s ORDER BY l.id LIMIT 2',(positive_id(shop,'店铺'),asin))
         rows=cur.fetchall()
@@ -40,6 +42,7 @@ def get(identifier):
 
 
 def resolve_sku(shop,sku):
+    shop_scope().require(shop)
     with database.transaction() as cur:
         cur.execute(SELECT+' AND l.shop_id=%s AND BINARY l.sku=BINARY %s LIMIT 2',(positive_id(shop,'店铺'),sku));rows=cur.fetchall()
     if len(rows)!=1:raise DomainError('SKU没有唯一有效Listing，不能打开ASIN对话',409)

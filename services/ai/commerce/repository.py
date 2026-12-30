@@ -1,4 +1,5 @@
 """经营事实包只读查询，使用现有表，不改源报表或隐式触发采集。"""
+from services.permissions.shop_scope import current as shop_scope
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from core.database import get_db_connection
@@ -37,8 +38,8 @@ def rows(cur, sql, args=(), limit=30000):
 
 def options(shop=None):
     with session() as cur:
-        shops = rows(cur, '''SELECT id,shop_name,marketplace_id FROM amazon_shops
-            WHERE status=1 AND region='na' AND marketplace_id=%s ORDER BY id''', (US,), 100)
+        shops = rows(cur, f'''SELECT id,shop_name,marketplace_id FROM amazon_shops
+            WHERE {shop_scope().condition('id')} AND status=1 AND region='na' AND marketplace_id=%s ORDER BY id''', (US,), 100)
         if shop is None:
             return {'shops': shops, 'products': []}
         if shop not in {s['id'] for s in shops}:
@@ -55,6 +56,7 @@ SECTIONS = frozenset({'business','advertising','operations','inventory','pricing
 
 def read(cur, shop_id, asin, start, end, *, sections=SECTIONS):
     """全量方案与分域讨论共用 SQL。所有查询先核对账户和 Listing。"""
+    shop_scope().require(shop_id)
     operation_since = datetime.now(timezone.utc) - timedelta(days=60)
     cur.execute('''SELECT id,shop_name,credential_group_id,marketplace_id,region,ads_profile_id
         FROM amazon_shops WHERE id=%s AND status=1''', (shop_id,))

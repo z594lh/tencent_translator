@@ -3,6 +3,7 @@ xlrd>=2.0.0
 beautifulsoup4>=4.10.0
 Flask>=2.0.0
 python-dotenv
+cryptography>=42
 google-genai
 flask-cors
 numpy>=1.21.0

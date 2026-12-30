@@ -1,4 +1,5 @@
 """发货管理只读查询。所有入口先限定店铺。"""
+from services.permissions.shop_scope import current as shop_scope
 from collections import defaultdict
 from core.database import get_db_connection
 
@@ -32,7 +33,7 @@ def attach_skus(cur, rows, plans=False):
 def search(cur, shop, filters, mode):
     plans = mode == 'plans'
     records = mode == 'skus'
-    where, args = (['t.shop_id=%s'], [shop]) if shop is not None else (['a.status=1'], [])
+    where, args = (['t.shop_id=%s'], [shop]) if shop is not None else (['a.status=1',shop_scope().condition('t.shop_id')], [])
     if plans:
         source = 'amazon_inbound_plans t'
         fields = """t.*,(SELECT COUNT(*) FROM amazon_inbound_shipments s

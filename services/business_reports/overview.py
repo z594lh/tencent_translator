@@ -1,4 +1,5 @@
 """经营日报明细、成本及趋势。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.business_reports import calendar, checks, changes
 from services.amazon_finance.accounts import accounts
@@ -57,6 +58,7 @@ def list_business_reports(query_args):
 
                 where_clauses = ["report_type = 'daily'"]
                 params = []
+                where_clauses.append(shop_scope().condition('shop_id'))
                 if shop_id is not None:
                     where_clauses.append("shop_id = %s"); params.append(shop_id)
                 if start_date:
@@ -113,6 +115,7 @@ def list_business_reports(query_args):
                 params = []
                 if report_type:
                     where_clauses.append("report_type = %s"); params.append(report_type)
+                where_clauses.append(shop_scope().condition('shop_id'))
                 if shop_id is not None:
                     where_clauses.append("shop_id = %s"); params.append(shop_id)
                 if start_date:
@@ -163,6 +166,7 @@ def business_summary(query_args):
         try:
             where_clauses = ["report_type = 'daily'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -221,6 +225,7 @@ def business_cost_breakdown(query_args):
         try:
             where_clauses = ["report_type = 'daily'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:
@@ -264,6 +269,7 @@ def business_trend(query_args):
         try:
             where_clauses = ["report_type = 'daily'"]
             params = []
+            where_clauses.append(shop_scope().condition('shop_id'))
             if shop_id is not None:
                 where_clauses.append("shop_id = %s"); params.append(shop_id)
             if start_date:

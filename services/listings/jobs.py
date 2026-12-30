@@ -6,6 +6,8 @@ from services.cron_tasks import catalog, repository as repo, service
 from services.cron_tasks.locking import identity, is_busy
 from services.listings.sync import _sync_listings
 from services.shops.repository import get_shop_by_id
+from services.permissions.shop_scope import resolve
+from services.permissions.authority import active_codes
 
 
 def _scope(shop_id):
@@ -62,6 +64,14 @@ def execute(run_id):
     if not row or row['task_id'] != 'listing' or row['status'] != 'running' or not row.get('listing_scope'):
         raise ValueError('无效的单店同步任务')
     scope = json.loads(row['listing_scope'])
+
+    def authorize():
+        with repo.transaction() as cur:
+            resolve(cur,row['actor_id']).require(scope['shop_id'])
+            if not {'amazon_listings:page','amazon_listings:sync'} <= active_codes(cur,row['actor_id']):
+                raise repo.TaskError('发起人已无 Listing 同步权限',403)
+
+    authorize()
     if scope != _scope(scope['shop_id']):
         raise ValueError('店铺绑定已变化')
 
@@ -72,6 +82,7 @@ def execute(run_id):
                         (json.dumps(dict(scope, progress=progress)), run_id))
 
     def page(number, fetched, expected):
+        authorize()
         update(dict(page=number, total_fetched=fetched, expected=expected))
 
     result = _sync_listings(scope['shop_id'], sync_products_async=False, progress=page, expected_scope=scope)

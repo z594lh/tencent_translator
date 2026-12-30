@@ -5,6 +5,7 @@
 金额只读 sku_profit，利润和退款原样汇总；仅 save_config 写配置表。
 没有广告接口、AI、导出、任务、定时同步或订单/财务写入。
 """
+from services.permissions.shop_scope import current as shop_scope
 from contextlib import contextmanager
 from datetime import timedelta
 from decimal import Decimal
@@ -83,6 +84,7 @@ def session(params, owner, write=False):
             if not write:
                 cursor.execute('SET SESSION TRANSACTION READ ONLY')
             conn.begin()
+            shop_scope().require(shop)
             cursor.execute('SELECT id,marketplace_id,region FROM amazon_shops WHERE id=%s AND status=1' +
                            (' FOR UPDATE' if write else ''), (shop,))
             row = cursor.fetchone()

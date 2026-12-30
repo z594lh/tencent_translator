@@ -233,6 +233,9 @@ def update_role_perm_list(role_id):
     """批量设置角色权限"""
     try:
         data = request.get_json()
+        if isinstance(data,dict) and 'shop_ids' in data and 'permission_ids' not in data:
+            assignments.save_role(request.current_user['id'],role_id,data['shop_ids'],data.get('expected'),shops=True)
+            return jsonify(status='success',message='店铺范围已保存')
         permission_ids = data.get('permission_ids') if isinstance(data, dict) else None
         if not isinstance(permission_ids, list):
             return jsonify({"status": "error", "message": "permission_ids 必须是数组"}), 400

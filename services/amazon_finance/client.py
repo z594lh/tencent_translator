@@ -83,7 +83,7 @@ class FinanceClient:
         if urlsplit(url).scheme != 'https':
             raise ValueError('报告下载地址无效')
         def download():
-            with requests.get(url,timeout=(10,90),stream=True) as response:
+            with requests.get(url,timeout=(10,90),stream=True,proxies=self.client.proxies) as response:
                 response.raise_for_status()
                 body = io.BytesIO()
                 for part in response.iter_content(65536):

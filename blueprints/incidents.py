@@ -1,4 +1,4 @@
-"""异常中心仅使用系统级跨店授权，不对普通业务账号开放。"""
+"""异常中心同时检查功能和店铺权限。无所属店铺的事件仅管理员可见。"""
 from flask import Blueprint, jsonify, request
 from blueprints.user_auth import login_required, permission_required
 from services.incident_center import queries, service

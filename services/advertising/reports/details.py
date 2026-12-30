@@ -1,4 +1,5 @@
 """广告报告搜索词、定向、活动和商品维度明细。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.business_reports.filters import _to_json_serializable, _parse_pagination, _get_shop_id_optional
 
@@ -115,6 +116,7 @@ def _query_raw_reports(report_type, shop_id=None, start_date=None, end_date=None
         where = ["report_type = %s"]
         params = [report_type]
 
+        where.append(shop_scope().condition('shop_id'))
         if shop_id is not None:
             where.append("shop_id = %s")
             params.append(shop_id)

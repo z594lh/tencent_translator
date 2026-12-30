@@ -1,4 +1,5 @@
 """广告组查询与竞价设置。"""
+from services.permissions.shop_scope import current as shop_scope
 from core.database import get_db_connection
 from services.shops.clients import get_ads_api_client
 from services.advertising.metrics import _get_shop_id_optional, _parse_pagination, _parse_date_range, _map_entity_row
@@ -81,6 +82,8 @@ def list_ad_groups(query_args):
             else:
                 entity_where.append("e.state = %s"); params.append(state)
 
+        report_on.append(shop_scope().condition('r.shop_id'))
+        entity_where.append("e.campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition('shop_id') + ")")
         on_sql = " AND ".join(report_on)
         where_sql = "WHERE " + " AND ".join(entity_where)
 
@@ -143,7 +146,7 @@ def ad_group_detail(ad_group_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            c.execute("SELECT * FROM amazon_ads_ad_groups WHERE ad_group_id = %s", (ad_group_id,))
+            c.execute("SELECT * FROM amazon_ads_ad_groups WHERE ad_group_id = %s AND campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition("shop_id") + ")", (ad_group_id,))
             row = c.fetchone()
         if not row:
             return ({"status": "error", "message": "广告组不存在"}), 404

@@ -37,6 +37,9 @@ def enqueue(managed_id,actor=None,source='manual',now=None):
     if now.tzinfo is None:raise DomainError('任务时钟必须包含时区')
     managed,identity=conversation_queries.managed_identity(managed_id)
     actor=positive_id(actor if actor is not None else managed['actor_id'],'人工授权人')
+    from services.permissions.shop_scope import for_actor
+    for_actor(actor).require(managed['shop_id'])
+    for_actor(managed['actor_id']).require(managed['shop_id'])
     daily_runner.authorize_actor(actor)
     today=now.astimezone(BJ).date()
     end=min(today-timedelta(days=1),now.astimezone(SOURCE_ZONE).date()-timedelta(days=1))
