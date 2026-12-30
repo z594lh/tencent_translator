@@ -1,693 +1,151 @@
-"""订单读写、关联财务更新及变更通知。"""
-import json
-from core.database import get_db_connection
-from services.notifications.events import fire
+"""一页订单、完整明细、报表脏日期及补偿在同一事务内提交。"""
+from core.database import transaction
+from services.amazon_finance.accounts import active_account
 from services.business_reports import changes
 
 
-def _iso_to_datetime(iso_str):
-    """将 Amazon SP-API 返回的 ISO 8601 UTC 时间转为 PDT (UTC-7) MySQL DATETIME
-    固定偏移仅用于订单原始存储，报表使用站点时区换算
-    """
-    if not iso_str:
-        return None
-    if isinstance(iso_str, str):
-        from datetime import datetime, timedelta, timezone as dt_timezone
-        s = iso_str.strip()
-        # 标准化为带时区的 ISO 8601
-        if s.endswith('Z'):
-            s = s[:-1] + '+00:00'
-        elif '+' not in s and '-' in s and 'T' in s:
-            # -07:00 / -08:00 等负偏移已带时区，无需处理
-            pass
-
-        try:
-            dt_utc = datetime.fromisoformat(s)
-            # 固定存储时钟不随夏令时改变
-            pdt_tz = dt_timezone(timedelta(hours=-7))
-            dt_pdt = dt_utc.astimezone(pdt_tz)
-            return dt_pdt.strftime('%Y-%m-%d %H:%M:%S')
-        except (ValueError, TypeError):
-            # 降级: 去除时区信息，保留原始值
-            s = iso_str.replace('Z', '')
-            if '+' in s:
-                s = s.split('+')[0]
-            if '-' in s and 'T' in s:
-                s = s.split('-')[0] if s.count('-') > 2 else s
-            return s.strip()
-    return iso_str
+class InvalidSnapshot(ValueError):
+    """有订单号，可单独补查，不可用残缺返回覆盖旧订单。"""
 
 
-def _parse_money(money_obj):
-    """解析金额对象，返回 (currency_code, amount)"""
-    if not money_obj:
-        return None, None
-    return money_obj.get('CurrencyCode'), money_obj.get('Amount')
+def check_binding(cur, account, *, bind=False):
+    if active_account(cur, account.id).scope != account.scope:
+        raise RuntimeError('订单同步期间账户已变化')
+    if bind:
+        cur.execute("""INSERT INTO amazon_order_sync_checkpoints(shop_id,scope_id,marketplace_id)
+            VALUES (%s,%s,%s) ON DUPLICATE KEY UPDATE shop_id=shop_id""",
+            (account.id,account.scope,account.market))
+    cur.execute("SELECT scope_id,synced_until FROM amazon_order_sync_checkpoints WHERE shop_id=%s",
+                (account.id,))
+    row = cur.fetchone()
+    if row and row['scope_id'] != account.scope:
+        raise RuntimeError('订单账户绑定变更，请先复核历史归属')
+    return row and row['synced_until']
 
 
-def _order_flag(value):
-    """兼容订单列表把布尔值作为字符串返回的情况。"""
-    return int(value is True or (isinstance(value, str) and value.strip().lower() == 'true'))
+def _upsert(cur, table, rows):
+    # 表和列来自固定映射，不使用上游字段名。未请求的字段保留旧值。
+    if not rows:
+        return
+    columns = tuple(rows[0])
+    immutable = {'shop_id','marketplace_id','amazon_order_id','order_item_id'}
+    updates = [f'{k}=VALUES({k})' for k in columns if k not in immutable]
+    query = (f"INSERT INTO {table} ({','.join(columns)},sync_time) "
+             f"VALUES ({','.join(['%s']*len(columns))},NOW()) "
+             f"ON DUPLICATE KEY UPDATE {','.join(updates)},sync_time=NOW()")
+    cur.executemany(query, [tuple(r[k] for k in columns) for r in rows])
 
 
-def sync_orders_to_db(shop_id, orders):
-    """
-    同步订单列表到数据库
-    """
-    if not orders:
-        return 0, None, []
-
-    conn = get_db_connection()
-    count = 0
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "SELECT amazon_order_id, order_status FROM amazon_orders WHERE shop_id = %s",
-                (shop_id,)
-            )
-            old_orders = {row['amazon_order_id']: row['order_status'] for row in cursor.fetchall()}
-
-            account = changes.current(cursor,shop_id)
-            ids = {o['AmazonOrderId'] for o in orders}
-            before = changes.orders(cursor,account,ids)
-            new_orders = []
-
-            for order in orders:
-                shipping = order.get('ShippingAddress', {}) or {}
-                buyer = order.get('BuyerInfo', {}) or {}
-                buyer_tax = buyer.get('BuyerTaxInfo', {}) or {}
-                default_ship = order.get('DefaultShipFromLocationAddress', {}) or {}
-                fulfillment = order.get('FulfillmentInstruction', {}) or {}
-                automated = order.get('AutomatedShippingSettings', {}) or {}
-                order_total = order.get('OrderTotal', {}) or {}
-                order_marketplace_id = order.get('MarketplaceId')
-
-                total_currency, total_amount = _parse_money(order_total)
-
-                sql = """
-                    INSERT INTO amazon_orders (
-                        shop_id, amazon_order_id, marketplace_id, seller_order_id,
-                        purchase_date, last_update_date, order_status,
-                        fulfillment_channel, sales_channel, order_channel,
-                        ship_service_level, shipment_service_level_category, order_type,
-                        number_of_items_shipped, number_of_items_unshipped,
-                        order_total_currency_code, order_total_amount,
-                        payment_method, payment_method_details, payment_execution_detail,
-                        earliest_ship_date, latest_ship_date, latest_delivery_date,
-                        promise_response_due_date,
-                        shipping_name, shipping_address_line1, shipping_address_line2,
-                        shipping_address_line3, shipping_city, shipping_state_or_region,
-                        shipping_postal_code, shipping_country_code, shipping_phone,
-                        shipping_address_type,
-                        buyer_email, buyer_name, buyer_tax_company_legal_name,
-                        buyer_tax_taxing_region, buyer_tax_tax_classifications,
-                        purchase_order_number,
-                        default_ship_from_name, default_ship_from_address_line1,
-                        default_ship_from_address_line2, default_ship_from_address_line3,
-                        default_ship_from_city, default_ship_from_state_or_region,
-                        default_ship_from_postal_code, default_ship_from_country_code,
-                        default_ship_from_phone, default_ship_from_address_type,
-                        is_business_order, is_prime, is_global_express_enabled,
-                        is_premium_order, is_sold_by_ab, is_iba, is_ispu,
-                        is_access_point_order, is_replacement_order, replaced_order_id,
-                        is_estimated_ship_date_set, has_regulated_items,
-                        fulfillment_supply_source_id, automated_shipping_has_settings,
-                        seller_note, easy_ship_shipment_status, electronic_invoice_status,
-                        cba_displayable_shipping_label, regulated_information,
-                        sync_time, timezone
-                    ) VALUES (
-                        %s, %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s, %s,
-                        %s,
-                        %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s, %s,
-                        %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        NOW(),
-                        'America/Los_Angeles'
-                    )
-                    ON DUPLICATE KEY UPDATE
-                        marketplace_id = VALUES(marketplace_id),
-                        seller_order_id = VALUES(seller_order_id),
-                        purchase_date = VALUES(purchase_date),
-                        last_update_date = VALUES(last_update_date),
-                        order_status = VALUES(order_status),
-                        fulfillment_channel = VALUES(fulfillment_channel),
-                        sales_channel = VALUES(sales_channel),
-                        order_channel = VALUES(order_channel),
-                        ship_service_level = VALUES(ship_service_level),
-                        shipment_service_level_category = VALUES(shipment_service_level_category),
-                        order_type = VALUES(order_type),
-                        number_of_items_shipped = VALUES(number_of_items_shipped),
-                        number_of_items_unshipped = VALUES(number_of_items_unshipped),
-                        order_total_currency_code = VALUES(order_total_currency_code),
-                        order_total_amount = VALUES(order_total_amount),
-                        payment_method = VALUES(payment_method),
-                        payment_method_details = VALUES(payment_method_details),
-                        payment_execution_detail = VALUES(payment_execution_detail),
-                        earliest_ship_date = VALUES(earliest_ship_date),
-                        latest_ship_date = VALUES(latest_ship_date),
-                        latest_delivery_date = VALUES(latest_delivery_date),
-                        promise_response_due_date = VALUES(promise_response_due_date),
-                        shipping_name = VALUES(shipping_name),
-                        shipping_address_line1 = VALUES(shipping_address_line1),
-                        shipping_address_line2 = VALUES(shipping_address_line2),
-                        shipping_address_line3 = VALUES(shipping_address_line3),
-                        shipping_city = VALUES(shipping_city),
-                        shipping_state_or_region = VALUES(shipping_state_or_region),
-                        shipping_postal_code = VALUES(shipping_postal_code),
-                        shipping_country_code = VALUES(shipping_country_code),
-                        shipping_phone = VALUES(shipping_phone),
-                        shipping_address_type = VALUES(shipping_address_type),
-                        buyer_email = VALUES(buyer_email),
-                        buyer_name = VALUES(buyer_name),
-                        buyer_tax_company_legal_name = VALUES(buyer_tax_company_legal_name),
-                        buyer_tax_taxing_region = VALUES(buyer_tax_taxing_region),
-                        buyer_tax_tax_classifications = VALUES(buyer_tax_tax_classifications),
-                        purchase_order_number = VALUES(purchase_order_number),
-                        default_ship_from_name = VALUES(default_ship_from_name),
-                        default_ship_from_address_line1 = VALUES(default_ship_from_address_line1),
-                        default_ship_from_address_line2 = VALUES(default_ship_from_address_line2),
-                        default_ship_from_address_line3 = VALUES(default_ship_from_address_line3),
-                        default_ship_from_city = VALUES(default_ship_from_city),
-                        default_ship_from_state_or_region = VALUES(default_ship_from_state_or_region),
-                        default_ship_from_postal_code = VALUES(default_ship_from_postal_code),
-                        default_ship_from_country_code = VALUES(default_ship_from_country_code),
-                        default_ship_from_phone = VALUES(default_ship_from_phone),
-                        default_ship_from_address_type = VALUES(default_ship_from_address_type),
-                        is_business_order = VALUES(is_business_order),
-                        is_prime = VALUES(is_prime),
-                        is_global_express_enabled = VALUES(is_global_express_enabled),
-                        is_premium_order = VALUES(is_premium_order),
-                        is_sold_by_ab = VALUES(is_sold_by_ab),
-                        is_iba = VALUES(is_iba),
-                        is_ispu = VALUES(is_ispu),
-                        is_access_point_order = VALUES(is_access_point_order),
-                        is_replacement_order = VALUES(is_replacement_order),
-                        replaced_order_id = VALUES(replaced_order_id),
-                        is_estimated_ship_date_set = VALUES(is_estimated_ship_date_set),
-                        has_regulated_items = VALUES(has_regulated_items),
-                        fulfillment_supply_source_id = VALUES(fulfillment_supply_source_id),
-                        automated_shipping_has_settings = VALUES(automated_shipping_has_settings),
-                        seller_note = VALUES(seller_note),
-                        easy_ship_shipment_status = VALUES(easy_ship_shipment_status),
-                        electronic_invoice_status = VALUES(electronic_invoice_status),
-                        cba_displayable_shipping_label = VALUES(cba_displayable_shipping_label),
-                        regulated_information = VALUES(regulated_information),
-                        timezone = VALUES(timezone),
-                        sync_time = NOW()
-                """
-
-                tax_classifications = buyer_tax.get('TaxClassifications', [])
-                payment_method_details = order.get('PaymentMethodDetails', [])
-                regulated_info = order.get('RegulatedInformation', {})
-
-                params = (
-                    shop_id,
-                    order.get('AmazonOrderId'),
-                    order_marketplace_id,
-                    order.get('SellerOrderId'),
-                    _iso_to_datetime(order.get('PurchaseDate')),
-                    _iso_to_datetime(order.get('LastUpdateDate')),
-                    order.get('OrderStatus'),
-                    order.get('FulfillmentChannel'),
-                    order.get('SalesChannel'),
-                    order.get('OrderChannel'),
-                    order.get('ShipServiceLevel'),
-                    order.get('ShipmentServiceLevelCategory'),
-                    order.get('OrderType'),
-                    order.get('NumberOfItemsShipped', 0),
-                    order.get('NumberOfItemsUnshipped', 0),
-                    total_currency,
-                    total_amount,
-                    order.get('PaymentMethod'),
-                    json.dumps(payment_method_details) if payment_method_details else None,
-                    json.dumps(order.get('PaymentExecutionDetail')) if order.get('PaymentExecutionDetail') else None,
-                    _iso_to_datetime(order.get('EarliestShipDate')),
-                    _iso_to_datetime(order.get('LatestShipDate')),
-                    _iso_to_datetime(order.get('LatestDeliveryDate')),
-                    _iso_to_datetime(order.get('PromiseResponseDueDate')),
-                    shipping.get('Name'),
-                    shipping.get('AddressLine1'),
-                    shipping.get('AddressLine2'),
-                    shipping.get('AddressLine3'),
-                    shipping.get('City'),
-                    shipping.get('StateOrRegion'),
-                    shipping.get('PostalCode'),
-                    shipping.get('CountryCode'),
-                    shipping.get('Phone'),
-                    shipping.get('AddressType'),
-                    buyer.get('BuyerEmail'),
-                    buyer.get('BuyerName'),
-                    buyer_tax.get('CompanyLegalName'),
-                    buyer_tax.get('TaxingRegion'),
-                    json.dumps(tax_classifications) if tax_classifications else None,
-                    buyer.get('PurchaseOrderNumber'),
-                    default_ship.get('Name'),
-                    default_ship.get('AddressLine1'),
-                    default_ship.get('AddressLine2'),
-                    default_ship.get('AddressLine3'),
-                    default_ship.get('City'),
-                    default_ship.get('StateOrRegion'),
-                    default_ship.get('PostalCode'),
-                    default_ship.get('CountryCode'),
-                    default_ship.get('Phone'),
-                    default_ship.get('AddressType'),
-                    _order_flag(order.get('IsBusinessOrder')),
-                    1 if order.get('IsPrime') else 0,
-                    1 if order.get('IsGlobalExpressEnabled') else 0,
-                    1 if order.get('IsPremiumOrder') else 0,
-                    1 if order.get('IsSoldByAB') else 0,
-                    1 if order.get('IsIBA') else 0,
-                    1 if order.get('IsISPU') else 0,
-                    1 if order.get('IsAccessPointOrder') else 0,
-                    _order_flag(order.get('IsReplacementOrder')),
-                    order.get('ReplacedOrderId'),
-                    1 if order.get('IsEstimatedShipDateSet') else 0,
-                    1 if order.get('HasRegulatedItems') else 0,
-                    fulfillment.get('FulfillmentSupplySourceId'),
-                    1 if automated.get('HasAutomatedShippingSettings') else 0,
-                    order.get('SellerNote'),
-                    order.get('EasyShipShipmentStatus'),
-                    order.get('ElectronicInvoiceStatus'),
-                    order.get('CbaDisplayableShippingLabel'),
-                    json.dumps(regulated_info) if regulated_info else None,
-                )
-
-                cursor.execute(sql, params)
-                count += 1
-
-                oid = order.get('AmazonOrderId')
-                new_status = order.get('OrderStatus')
-                old_status = old_orders.get(oid)
-                if old_status is None:
-                    new_orders.append({
-                        'order_id': oid,
-                        'order_status': new_status,
-                        'buyer_name': (buyer or {}).get('BuyerName', ''),
-                        'purchase_date': order.get('PurchaseDate', ''),
-                        'item_count': (order.get('NumberOfItemsUnshipped', 0) or 0) + (order.get('NumberOfItemsShipped', 0) or 0)
-                    })
-                elif old_status != 'Canceled' and new_status == 'Canceled':
-                    fire('order_cancelled',
-                         shop_id=shop_id,
-                         order_id=oid,
-                         buyer_name=(buyer or {}).get('BuyerName', ''))
-
-            changes.changed_orders(cursor,account,ids,before)
-            conn.commit()
-    except Exception as e:
-        conn.rollback()
-        return 0, str(e), []
-    finally:
-        conn.close()
-
-    return count, None, new_orders
+def _preserve(new, old):
+    if old:
+        for k in new:
+            # 本次已给出完整商品价时，以本次收费明细为准，避免保留已取消的旧运费。
+            if new.get('item_price_amount') is not None and k.endswith(('_amount','_currency_code')):
+                continue
+            if new[k] is None and k not in ('replaced_order_id','buyer_cancel_reason'):
+                new[k] = old[k]
 
 
-def sync_order_items_to_db(shop_id, order_id, marketplace_id, items):
-    """
-    同步订单商品列表到数据库
-    """
-    if not items:
-        return 0, None
-
-    conn = get_db_connection()
-    count = 0
-    try:
-        with conn.cursor() as cursor:
-            before = changes.item_snapshot(cursor,shop_id,order_id)
-            for item in items:
-                buyer_info = item.get('BuyerInfo', {}) or {}
-                buyer_customized = buyer_info.get('BuyerCustomizedInfo', {}) or {}
-                buyer_cancel = item.get('BuyerRequestedCancel', {}) or {}
-
-                item_price = item.get('ItemPrice', {}) or {}
-                shipping_price = item.get('ShippingPrice', {}) or {}
-                gift_wrap_price = buyer_info.get('GiftWrapPrice', {}) or {}
-                item_tax = item.get('ItemTax', {}) or {}
-                shipping_tax = item.get('ShippingTax', {}) or {}
-                gift_wrap_tax = item.get('GiftWrapTax', {}) or {}
-                shipping_discount = item.get('ShippingDiscount', {}) or {}
-                promotion_discount = item.get('PromotionDiscount', {}) or {}
-                cod_fee = item.get('CODFee', {}) or {}
-                cod_fee_discount = item.get('CODFeeDiscount', {}) or {}
-                points = item.get('PointsGranted', {}) or {}
-
-                item_price_currency, item_price_amount = _parse_money(item_price)
-                shipping_price_currency, shipping_price_amount = _parse_money(shipping_price)
-                gift_wrap_price_currency, gift_wrap_price_amount = _parse_money(gift_wrap_price)
-                item_tax_currency, item_tax_amount = _parse_money(item_tax)
-                shipping_tax_currency, shipping_tax_amount = _parse_money(shipping_tax)
-                gift_wrap_tax_currency, gift_wrap_tax_amount = _parse_money(gift_wrap_tax)
-                shipping_discount_currency, shipping_discount_amount = _parse_money(shipping_discount)
-                promotion_discount_currency, promotion_discount_amount = _parse_money(promotion_discount)
-                cod_fee_currency, cod_fee_amount = _parse_money(cod_fee)
-                cod_fee_discount_currency, cod_fee_discount_amount = _parse_money(cod_fee_discount)
-
-                sql = """
-                    INSERT INTO amazon_order_items (
-                        shop_id, amazon_order_id, order_item_id, marketplace_id,
-                        asin, seller_sku, title, product_info,
-                        quantity_ordered, quantity_shipped,
-                        item_price_currency_code, item_price_amount,
-                        shipping_price_currency_code, shipping_price_amount,
-                        gift_wrap_price_currency_code, gift_wrap_price_amount,
-                        item_tax_currency_code, item_tax_amount,
-                        shipping_tax_currency_code, shipping_tax_amount,
-                        gift_wrap_tax_currency_code, gift_wrap_tax_amount,
-                        shipping_discount_currency_code, shipping_discount_amount,
-                        promotion_discount_currency_code, promotion_discount_amount,
-                        cod_fee_currency_code, cod_fee_amount,
-                        cod_fee_discount_currency_code, cod_fee_discount_amount,
-                        price_designation, condition_id, condition_subtype_id, condition_note,
-                        is_gift, gift_message_text, gift_wrap_level,
-                        buyer_customized_info_url,
-                        serial_numbers, promotion_ids, points_granted,
-                        buyer_requested_cancel, buyer_cancel_reason,
-                        is_transparency, serial_number_required, ioss_number,
-                        scheduled_delivery_start_date, scheduled_delivery_end_date,
-                        sync_time
-                    ) VALUES (
-                        %s, %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s, %s,
-                        %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s, %s,
-                        %s, %s,
-                        %s, %s,
-                        NOW()
-                    )
-                    ON DUPLICATE KEY UPDATE
-                        marketplace_id = VALUES(marketplace_id),
-                        asin = VALUES(asin),
-                        seller_sku = VALUES(seller_sku),
-                        title = VALUES(title),
-                        product_info = VALUES(product_info),
-                        quantity_ordered = VALUES(quantity_ordered),
-                        quantity_shipped = VALUES(quantity_shipped),
-                        item_price_currency_code = VALUES(item_price_currency_code),
-                        item_price_amount = VALUES(item_price_amount),
-                        shipping_price_currency_code = VALUES(shipping_price_currency_code),
-                        shipping_price_amount = VALUES(shipping_price_amount),
-                        gift_wrap_price_currency_code = VALUES(gift_wrap_price_currency_code),
-                        gift_wrap_price_amount = VALUES(gift_wrap_price_amount),
-                        item_tax_currency_code = VALUES(item_tax_currency_code),
-                        item_tax_amount = VALUES(item_tax_amount),
-                        shipping_tax_currency_code = VALUES(shipping_tax_currency_code),
-                        shipping_tax_amount = VALUES(shipping_tax_amount),
-                        gift_wrap_tax_currency_code = VALUES(gift_wrap_tax_currency_code),
-                        gift_wrap_tax_amount = VALUES(gift_wrap_tax_amount),
-                        shipping_discount_currency_code = VALUES(shipping_discount_currency_code),
-                        shipping_discount_amount = VALUES(shipping_discount_amount),
-                        promotion_discount_currency_code = VALUES(promotion_discount_currency_code),
-                        promotion_discount_amount = VALUES(promotion_discount_amount),
-                        cod_fee_currency_code = VALUES(cod_fee_currency_code),
-                        cod_fee_amount = VALUES(cod_fee_amount),
-                        cod_fee_discount_currency_code = VALUES(cod_fee_discount_currency_code),
-                        cod_fee_discount_amount = VALUES(cod_fee_discount_amount),
-                        price_designation = VALUES(price_designation),
-                        condition_id = VALUES(condition_id),
-                        condition_subtype_id = VALUES(condition_subtype_id),
-                        condition_note = VALUES(condition_note),
-                        is_gift = VALUES(is_gift),
-                        gift_message_text = VALUES(gift_message_text),
-                        gift_wrap_level = VALUES(gift_wrap_level),
-                        buyer_customized_info_url = VALUES(buyer_customized_info_url),
-                        serial_numbers = VALUES(serial_numbers),
-                        promotion_ids = VALUES(promotion_ids),
-                        points_granted = VALUES(points_granted),
-                        buyer_requested_cancel = VALUES(buyer_requested_cancel),
-                        buyer_cancel_reason = VALUES(buyer_cancel_reason),
-                        is_transparency = VALUES(is_transparency),
-                        serial_number_required = VALUES(serial_number_required),
-                        ioss_number = VALUES(ioss_number),
-                        scheduled_delivery_start_date = VALUES(scheduled_delivery_start_date),
-                        scheduled_delivery_end_date = VALUES(scheduled_delivery_end_date),
-                        sync_time = NOW()
-                """
-
-                serial_numbers = item.get('SerialNumbers', [])
-                promotion_ids = item.get('PromotionIds', [])
-
-                params = (
-                    shop_id,
-                    order_id,
-                    item.get('OrderItemId'),
-                    marketplace_id,
-                    item.get('ASIN'),
-                    item.get('SellerSKU'),
-                    item.get('Title'),
-                    json.dumps(item.get('ProductInfo')) if item.get('ProductInfo') else None,
-                    item.get('QuantityOrdered', 0),
-                    item.get('QuantityShipped', 0),
-                    item_price_currency, item_price_amount,
-                    shipping_price_currency, shipping_price_amount,
-                    gift_wrap_price_currency, gift_wrap_price_amount,
-                    item_tax_currency, item_tax_amount,
-                    shipping_tax_currency, shipping_tax_amount,
-                    gift_wrap_tax_currency, gift_wrap_tax_amount,
-                    shipping_discount_currency, shipping_discount_amount,
-                    promotion_discount_currency, promotion_discount_amount,
-                    cod_fee_currency, cod_fee_amount,
-                    cod_fee_discount_currency, cod_fee_discount_amount,
-                    item.get('PriceDesignation'),
-                    item.get('ConditionId'),
-                    item.get('ConditionSubtypeId'),
-                    item.get('ConditionNote'),
-                    1 if item.get('IsGift') else 0,
-                    buyer_info.get('GiftMessageText'),
-                    buyer_info.get('GiftWrapLevel'),
-                    buyer_customized.get('CustomizedURL'),
-                    json.dumps(serial_numbers) if serial_numbers else None,
-                    json.dumps(promotion_ids) if promotion_ids else None,
-                    json.dumps(points) if points else None,
-                    1 if buyer_cancel.get('IsBuyerRequestedCancel') in (True, 'true') else 0,
-                    buyer_cancel.get('BuyerCancelReason'),
-                    1 if item.get('IsTransparency') else 0,
-                    1 if item.get('SerialNumberRequired') else 0,
-                    item.get('IossNumber'),
-                    _iso_to_datetime(item.get('ScheduledDeliveryStartDate')),
-                    _iso_to_datetime(item.get('ScheduledDeliveryEndDate')),
-                )
-
-                cursor.execute(sql, params)
-                count += 1
-
-            if before != changes.item_snapshot(cursor,shop_id,order_id):
-                changes.changed_orders(cursor,changes.current(cursor,shop_id),[order_id])
-            # 更新订单的 items_sync_time
-            cursor.execute(
-                "UPDATE amazon_orders SET items_sync_time = NOW() WHERE shop_id = %s AND amazon_order_id = %s",
-                (shop_id, order_id)
-            )
-
-            conn.commit()
-    except Exception as e:
-        conn.rollback()
-        return 0, str(e)
-    finally:
-        conn.close()
-
-    return count, None
+def _validate(header, lines, old, existing):
+    if old:
+        if old['marketplace_id'] != header['marketplace_id'] or old['purchase_date'] != header['purchase_date']:
+            raise InvalidSnapshot()
+        if old['last_update_date'] and old['last_update_date'] > header['last_update_date']:
+            raise InvalidSnapshot()
+        if old['order_status'] == 'Canceled' and header['order_status'] != 'Canceled':
+            raise InvalidSnapshot()
+        if old['order_total_currency_code'] and header['order_total_currency_code'] and (
+                old['order_total_currency_code']!=header['order_total_currency_code']):
+            raise InvalidSnapshot()
+        if old['order_status']=='Shipped' and header['order_status'] in ('Pending','Unshipped','PendingAvailability'):
+            raise InvalidSnapshot()
+    if existing.keys() - {r['order_item_id'] for r in lines}:
+        raise InvalidSnapshot()
+    for row in lines:
+        past = existing.get(row['order_item_id'])
+        if past:
+            for key in ('seller_sku','asin','marketplace_id','item_price_currency_code'):
+                if past[key] and row[key] and past[key] != row[key]:
+                    raise InvalidSnapshot()
+            if past['item_price_amount'] is not None and row['item_price_amount'] is None and header['order_status'] != 'Canceled':
+                raise InvalidSnapshot()
+        _preserve(row,past)
+    _preserve(header,old)
 
 
-def get_orders_from_db(shop_id, order_status=None, amazon_order_id=None,
-                       buyer_name=None, sku=None, purchase_date_from=None, purchase_date_to=None,
-                       page=1, page_size=20):
-    """
-    从数据库分页查询订单列表，每个订单附带商品汇总：
-    - sku: seller_sku
-    - quantity: quantity_ordered
-    - name_cn: 本地产品表的中文名（优先 declare_name_cn，其次 product_name）
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            conditions = ["o.shop_id = %s"]
-            params = [shop_id]
-
-            if order_status:
-                conditions.append("o.order_status = %s")
-                params.append(order_status)
-            if amazon_order_id:
-                conditions.append("o.amazon_order_id = %s")
-                params.append(amazon_order_id)
-            if buyer_name:
-                conditions.append("o.buyer_name LIKE %s")
-                params.append(f"%{buyer_name}%")
-            if sku:
-                conditions.append("EXISTS (SELECT 1 FROM amazon_order_items i WHERE i.shop_id = o.shop_id AND i.amazon_order_id = o.amazon_order_id AND i.seller_sku = %s)")
-                params.append(sku)
-            if purchase_date_from:
-                conditions.append("o.purchase_date >= %s")
-                params.append(purchase_date_from)
-            if purchase_date_to:
-                conditions.append("o.purchase_date < DATE_ADD(%s, INTERVAL 1 DAY)")
-                params.append(purchase_date_to)
-
-            where_clause = " AND ".join(conditions)
-
-            # 1. 查总数
-            cursor.execute(
-                f"SELECT COUNT(*) as total FROM amazon_orders o WHERE {where_clause}",
-                tuple(params)
-            )
-            total = cursor.fetchone()['total']
-
-            # 2. 查分页订单
-            offset = (page - 1) * page_size
-            sql = f"""
-                SELECT o.*
-                FROM amazon_orders o
-                WHERE {where_clause}
-                ORDER BY o.purchase_date DESC
-                LIMIT %s OFFSET %s
-            """
-            cursor.execute(sql, tuple(params + [page_size, offset]))
-            rows = cursor.fetchall()
-
-            # 3. 批量查当前页所有订单的商品项（连表 products 取中文名）
-            items_map = {}  # key: amazon_order_id -> list of items
-            if rows:
-                order_ids = [(r['shop_id'], r['amazon_order_id']) for r in rows]
-                # 构建 IN 条件
-                placeholders = ', '.join(['(%s, %s)'] * len(order_ids))
-                flat_ids = [v for pair in order_ids for v in pair]
-
-                items_sql = f"""
-                    SELECT
-                        i.shop_id,
-                        i.amazon_order_id,
-                        i.seller_sku,
-                        i.quantity_ordered,
-                        i.title,
-                        i.asin,
-                        COALESCE(NULLIF(p.declare_name_cn, ''), p.product_name) AS name_cn,
-                        p.image_url AS local_image_url
-                    FROM amazon_order_items i
-                    LEFT JOIN products p ON i.seller_sku = p.seller_sku
-                    WHERE (i.shop_id, i.amazon_order_id) IN ({placeholders})
-                    ORDER BY i.shop_id, i.amazon_order_id, i.id ASC
-                """
-                cursor.execute(items_sql, tuple(flat_ids))
-                for item_row in cursor.fetchall():
-                    oid = item_row['amazon_order_id']
-                    if oid not in items_map:
-                        items_map[oid] = []
-                    items_map[oid].append({
-                        'seller_sku': item_row['seller_sku'],
-                        'quantity_ordered': item_row['quantity_ordered'],
-                        'title': item_row['title'],
-                        'asin': item_row['asin'],
-                        'name_cn': item_row['name_cn'] or '',
-                        'local_image_url': item_row['local_image_url'] or '',
-                    })
-
-            # 4. 将商品列表挂到每个订单上
-            for row in rows:
-                oid = row['amazon_order_id']
-                items = items_map.get(oid, [])
-                row['items'] = items
-                row['item_count'] = len(items)
-
-            return {
-                "list": rows,
-                "total": total,
-                "page": page,
-                "page_size": page_size
-            }
-    finally:
-        conn.close()
+def _different(row, old):
+    return not old or any(v != old[k] for k,v in row.items())
 
 
-def get_order_detail_from_db(shop_id, order_id):
-    """
-    从数据库查询单个订单详情（含商品列表）
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT * FROM amazon_orders WHERE shop_id = %s AND amazon_order_id = %s
-            """, (shop_id, order_id))
-            order_row = cursor.fetchone()
+def save_page(account, snapshots, failures):
+    """仅按本页编号批量锁定。任何数据库错误回滚整页，调用方不得推进水位。"""
+    sid = account.id
+    keys = tuple(sorted(set(snapshots) | set(failures)))
+    if not keys:
+        return [], 0, []
+    events, headers, items, done = [], [], [], []
+    with transaction(write=True) as cur:
+        cur.execute("SELECT id FROM amazon_shops WHERE id=%s FOR UPDATE",(sid,))
+        cur.fetchone()
+        check_binding(cur, account, bind=True)
+        before = changes.orders(cur,account,keys) if changes.supported(account) else {}
+        previous, grouped = {}, {}
+        if snapshots:
+            header, lines = next(iter(snapshots.values()))
+            cur.execute(f"""SELECT {','.join(header)},items_sync_time FROM amazon_orders
+                WHERE shop_id=%s AND amazon_order_id IN %s FOR UPDATE""",(sid,keys))
+            previous = {r['amazon_order_id']:r for r in cur.fetchall()}
+            cur.execute(f"""SELECT {','.join(lines[0])} FROM amazon_order_items
+                WHERE shop_id=%s AND amazon_order_id IN %s FOR UPDATE""",(sid,keys))
+            for r in cur.fetchall():
+                grouped.setdefault(r['amazon_order_id'],{})[r['order_item_id']] = r
 
-            if not order_row:
-                return None
+        item_changes = set()
+        for oid,(header,lines) in snapshots.items():
+            old = previous.get(oid)
+            existing = grouped.get(oid,{})
+            try:
+                _validate(header,lines,old,existing)
+            except InvalidSnapshot:
+                failures[oid] = 'snapshot_conflict'
+                continue
+            done.append(oid)
+            modified = [r for r in lines if _different(r,existing.get(r['order_item_id']))]
+            if not modified and not _different(header,old) and old['items_sync_time']:
+                continue
+            headers.append(header)
+            items.extend(modified)
+            for line in modified:
+                past = existing.get(line['order_item_id'])
+                if not past or any(line[k]!=past[k] for k in (
+                        'asin','seller_sku','quantity_ordered','quantity_shipped','item_price_amount',
+                        'item_price_currency_code','promotion_discount_amount','promotion_discount_currency_code')):
+                    item_changes.add(oid)
+            if not old or (old['order_status']!='Canceled' and header['order_status']=='Canceled'):
+                events.append((not old,header,lines))
 
-            cursor.execute("""
-                SELECT
-                    i.*,
-                    p.product_name as local_product_name,
-                    p.declare_name_cn,
-                    p.declare_name_en,
-                    p.image_url as local_image_url
-                FROM amazon_order_items i
-                LEFT JOIN products p ON i.seller_sku = p.seller_sku
-                WHERE i.shop_id = %s AND i.amazon_order_id = %s
-                ORDER BY i.id ASC
-            """, (shop_id, order_id))
-            items = cursor.fetchall()
-
-            order_row['items'] = items
-            return order_row
-    finally:
-        conn.close()
-
-
-def get_order_ids_from_db(shop_id, order_statuses=None):
-    """
-    从数据库获取所有订单ID列表
-    """
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            conditions = ["shop_id = %s"]
-            params = [shop_id]
-
-            if order_statuses:
-                placeholders = ','.join(['%s'] * len(order_statuses))
-                conditions.append(f"order_status IN ({placeholders})")
-                params.extend(order_statuses)
-
-            where_clause = " AND ".join(conditions)
-            sql = f"SELECT amazon_order_id FROM amazon_orders WHERE {where_clause} ORDER BY purchase_date DESC"
-            cursor.execute(sql, tuple(params))
-            return [row['amazon_order_id'] for row in cursor.fetchall()]
-    finally:
-        conn.close()
+        _upsert(cur,'amazon_orders',headers)
+        _upsert(cur,'amazon_order_items',items)
+        if headers:
+            ids = tuple(h['amazon_order_id'] for h in headers)
+            cur.execute("""UPDATE amazon_orders SET items_sync_time=NOW()
+                WHERE shop_id=%s AND amazon_order_id IN %s""",(sid,ids))
+            if changes.supported(account):
+                for key in item_changes:
+                    before.pop(key,None)
+                changes.changed_orders(cur,account,keys,before)
+        if failures:
+            cur.executemany("""INSERT INTO amazon_order_sync_pending(scope_id,amazon_order_id,reason,retry_at)
+                VALUES(%s,%s,%s,UTC_TIMESTAMP()+INTERVAL 15 MINUTE)
+                ON DUPLICATE KEY UPDATE reason=VALUES(reason),
+                retry_at=TIMESTAMPADD(MINUTE,LEAST(1440,15*POW(2,LEAST(7,attempts))),UTC_TIMESTAMP()),
+                attempts=attempts+1""",[(account.scope,k,v) for k,v in failures.items()])
+        recovered = []
+        if done:
+            cur.execute("""SELECT amazon_order_id FROM amazon_order_sync_pending
+                WHERE scope_id=%s AND amazon_order_id IN %s""",(account.scope,tuple(done)))
+            recovered = [r['amazon_order_id'] for r in cur.fetchall()]
+            if recovered:
+                cur.execute("DELETE FROM amazon_order_sync_pending WHERE scope_id=%s AND amazon_order_id IN %s",
+                            (account.scope,tuple(recovered)))
+    return events,len(headers),recovered

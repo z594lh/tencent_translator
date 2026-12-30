@@ -138,55 +138,6 @@ class AmazonSpApiClient:
         self._raise_for_status(resp)
         return self._parse_response(resp)
 
-    # -------------------- Orders API --------------------
-
-    def get_orders(
-        self,
-        created_after: str = None,
-        created_before: str = None,
-        last_updated_after: str = None,
-        order_statuses: list = None,
-        marketplace_ids: list = None,
-        max_results: int = 100,
-        next_token: str = None,
-    ) -> dict:
-        """
-        获取订单列表
-        https://developer-docs.amazon.com/sp-api/docs/orders-api-v0-reference#getorders
-        """
-        params = {"MaxResultsPerPage": max(1, min(max_results, 100))}
-        if created_after:
-            params["CreatedAfter"] = created_after
-        if created_before:
-            params["CreatedBefore"] = created_before
-        if last_updated_after:
-            params["LastUpdatedAfter"] = last_updated_after
-        if order_statuses:
-            params["OrderStatuses"] = ",".join(order_statuses)
-        if marketplace_ids:
-            params["MarketplaceIds"] = ",".join(marketplace_ids)
-        else:
-            params["MarketplaceIds"] = self.marketplace_id
-        if next_token:
-            params["NextToken"] = next_token
-
-        return self._request("GET", "/orders/v0/orders", params=params)
-
-    def get_order(self, order_id: str) -> dict:
-        """获取单个订单详情"""
-        return self._request("GET", f"/orders/v0/orders/{order_id}")
-
-    def get_order_items(self, order_id: str, next_token: str = None, max_results: int = 100) -> dict:
-        """获取订单商品列表"""
-        params = {"MaxResultsPerPage": max(1, min(max_results, 100))}
-        if next_token:
-            params["NextToken"] = next_token
-        return self._request("GET", f"/orders/v0/orders/{order_id}/orderItems", params=params)
-
-    def get_order_buyer_info(self, order_id: str) -> dict:
-        """获取订单买家信息（PII 权限需要额外申请）"""
-        return self._request("GET", f"/orders/v0/orders/{order_id}/buyerInfo")
-
     # -------------------- Reports API --------------------
 
     def get_reports(
@@ -658,5 +609,3 @@ class AmazonSpApiClient:
             "locale": locale,
         }
         return self._request("GET", f"/definitions/2020-09-01/productTypes/{product_type}", params=params)
-
-

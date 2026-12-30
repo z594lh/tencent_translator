@@ -32,9 +32,9 @@ def _task(key, script, title, scope, *args, manual=True):
 
 
 TASKS = {t.id: t for t in (
-    _task('orders_recent', 'orders', '近期订单同步', '全部启用店铺，最近24小时', '--recent'),
-    _task('orders_week', 'orders', '本周订单同步', '全部启用店铺，最近7天', '--week'),
-    _task('orders_month', 'orders', '本月订单列表同步', '全部启用店铺，最近30天，仅订单列表', '--month'),
+    _task('orders_recent', 'orders', '近期订单同步', '按店铺增量同步订单和明细，补偿待复查订单', '--recent'),
+    _task('orders_week', 'orders', '本周订单同步', '复核最近7天有更新的订单与明细', '--week'),
+    _task('orders_month', 'orders', '本月订单同步', '复核最近30天有更新的订单与明细', '--month'),
     _task('inventory', 'inventory', 'FBA库存同步', '全部启用店铺，当前库存'),
     _task('listing', 'listing', 'Listing同步', '全部启用店铺，按原脚本同步'),
     _task('inbound_recent', 'inbound', '近期入库同步', '按店铺更新新增、变动、上次失败的计划及未结束货件', '--30min'),
