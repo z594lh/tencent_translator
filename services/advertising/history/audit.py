@@ -102,9 +102,8 @@ def begin(acct, resource, method, path, payload):
     started = repo.now_ms()
     plans = []
     with repo.transaction() as c:
-        # 即使是同值请求也先确认两张表可用，缺迁移时不能先发送再发现无法留痕。
+        # 发送真实修改前先确认本地审计表可用，回执不依赖任何历史补查。
         c.execute('SELECT id FROM amazon_ads_history LIMIT 0')
-        repo.ensure_state(c, {**acct, 'scope': 'shop', 'campaign_id': None, 'ad_group_id': None})
         for index, item in enumerate(items):
             if not isinstance(item, dict): raise repo.HistoryError('广告写入项无效')
             eid = str(item[id_key]) if item.get(id_key) else None
@@ -162,12 +161,11 @@ def _response_id(entry, id_key):
 
 
 def finish(acct, resource, plans, response=None, error=None):
-    """保存逐项平台结果并关联既有事件，不修改实际执行人或伪造平台成功。"""
+    """保存逐项平台结果，不修改实际执行人或伪造平台成功。"""
     state = operation_identity.ads_state()
     key = RESOURCES[resource][1]
     outcome = results(response, key, plans) if response is not None else {}
     accepted = 0
-    accepted_entities = []
     with repo.transaction() as c:
         for plan in plans:
             status, entry = outcome.get(plan['index'], ('unknown', {}))
@@ -191,21 +189,9 @@ def finish(acct, resource, plans, response=None, error=None):
                           (status, eid, campaign, group, repo.now_ms(), 'failed' if status=='failed' else 'pending', message, row_id))
             if status == 'accepted':
                 accepted += 1
-                accepted_entities.append((plan['kind'], eid))
                 if plan['creating']:
                     state.ads_history_new[(plan['kind'], eid)] = {**plan['item'], 'campaign_id': campaign,
                                                             'ad_group_id': group, 'entity_name': plan['item'].get('name', '')}
-            if campaign and status != 'failed':
-                repo.mark_dirty(c, {**acct, 'scope': 'group' if group else 'campaign', 'campaign_id': campaign, 'ad_group_id': group})
-                # 队列只引用刚保存的真实操作与窄时间窗，不在写入请求中调用历史API。
-                from services.advertising.history.jobs import enqueue_events
-                enqueue_events(c, acct, plan['ids'])
-        # 平台事件先被另一采集进程保存时，只读本地证据补关联，不新增API调用。
-        from services.advertising.history.events import normalize_event
-        for kind, eid in accepted_entities:
-            for raw in repo.reconcile(c, acct, kind, eid):
-                event = normalize_event(c, {**acct, 'scope': 'shop', 'campaign_id': None, 'ad_group_id': None}, raw, 0, repo.now_ms()+1000)
-                repo.save_event(c, acct, event, allow_merge=True)
         state.ads_history_accepted += accepted
     return accepted == len(plans)
 

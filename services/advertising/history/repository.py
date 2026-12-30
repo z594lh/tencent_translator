@@ -44,6 +44,26 @@ def transaction():
         conn.close()
 
 
+@contextmanager
+def manual_lock(acct):
+    """按广告账户互斥。连接只持有会话锁，外部查询期间没有事务或行锁。"""
+    name = 'ads_hist_' + digest([acct['region'], acct['profile_id']])[:40]
+    conn = get_db_connection()
+    try:
+        conn.autocommit(True)
+        with conn.cursor() as cur:
+            cur.execute('SELECT GET_LOCK(%s,0) AS acquired', (name,))
+            acquired = cur.fetchone()['acquired']
+            if acquired == 0:
+                raise HistoryError('该广告账户正在补查，请稍后再试',409)
+            if acquired != 1:
+                raise HistoryError('暂时无法锁定广告账户',503)
+        yield
+    finally:
+        # 关闭独立物理连接即释放命名锁。
+        conn.close()
+
+
 def account(shop_id):
     from services.shops.repository import get_shop_by_id
     from services.advertising.scope import positive_id
@@ -86,28 +106,6 @@ def entity(c, acct, kind, identifier):
     else:
         return None
     return c.fetchone()
-
-
-def scope_key(ctx):
-    return str(ctx.get('ad_group_id') or ctx.get('campaign_id') or '0')
-
-
-def ensure_state(c, ctx):
-    c.execute('''INSERT IGNORE INTO amazon_ads_history_sync
-                 (shop_id,region,profile_id,scope,scope_id,campaign_id,ad_group_id)
-                 VALUES (%s,%s,%s,%s,%s,%s,%s)''',
-              (ctx['shop_id'], ctx['region'], ctx['profile_id'], ctx['scope'], scope_key(ctx),
-               ctx.get('campaign_id'), ctx.get('ad_group_id')))
-    c.execute('''SELECT * FROM amazon_ads_history_sync WHERE region=%s AND profile_id=%s
-                 AND scope=%s AND scope_id=%s FOR UPDATE''',
-              (ctx['region'], ctx['profile_id'], ctx['scope'], scope_key(ctx)))
-    return c.fetchone()
-
-
-def mark_dirty(c, ctx):
-    state = ensure_state(c, ctx)
-    c.execute('''UPDATE amazon_ads_history_sync SET dirty_version=dirty_version+1,
-                 dirty_since_ms=COALESCE(dirty_since_ms,%s) WHERE id=%s''', (now_ms(), state['id']))
 
 
 def insert_local(c, row):
@@ -185,6 +183,10 @@ def save_event(c, acct, event, allow_merge=False):
     c.execute('''SELECT * FROM amazon_ads_history WHERE region=%s AND profile_id=%s AND event_fingerprint=%s FOR UPDATE''',
               (acct['region'], acct['profile_id'], event['fingerprint']))
     existing = c.fetchone()
+    if existing and any(str(existing[k]) != str(acct[k]) for k in ('shop_id','credential_group_id','marketplace_id')):
+        raise HistoryError('该平台历史已归属其他账户，未合并', 502)
+    if existing and any(existing[k] and str(existing[k]) != str(event[k]) for k in ('campaign_id','ad_group_id')):
+        raise HistoryError('该平台历史与原活动或广告组归属冲突，未合并', 502)
     if existing and existing['source'] == 'ERP':
         return 0
     if existing and not allow_merge:
@@ -201,7 +203,11 @@ def save_event(c, acct, event, allow_merge=False):
                  AND merged_into_id IS NULL FOR UPDATE''',
               (acct['region'], acct['profile_id'], event['entity_type'], event['entity_id'], event['change_type'],
                event['timestamp'] - 300000, event['timestamp'] + 300000))
-    candidates = [r for r in c.fetchall() if compatible(r, event)]
+    candidates = [r for r in c.fetchall() if all(
+        str(r[k]) == str(acct[k]) for k in ('shop_id','credential_group_id','marketplace_id'))
+        and str(r['campaign_id']) == str(event['campaign_id'])
+        and str(r['ad_group_id'] or '') == str(event['ad_group_id'] or '')
+        and compatible(r, event)]
     # 还需保证该ERP行在窗口内也仅对应这一条平台事件，连续往返同价不得凭单向唯一合并。
     if allow_merge and len(candidates) == 1:
         local = candidates[0]
@@ -230,12 +236,3 @@ def save_event(c, acct, event, allow_merge=False):
     c.execute(f'''INSERT INTO amazon_ads_history ({','.join(fields)},created_at,updated_at)
                   VALUES ({','.join(['%s'] * len(fields))},UTC_TIMESTAMP(),UTC_TIMESTAMP())''', values)
     return 1
-
-
-def reconcile(c, acct, entity_type, entity_id):
-    """ERP响应晚于平台采集时再次关联；候选均已存储再判断。"""
-    c.execute('''SELECT platform_event FROM amazon_ads_history WHERE region=%s AND profile_id=%s
-                 AND entity_type=%s AND entity_id=%s AND source='PLATFORM' AND merged_into_id IS NULL
-                 AND platform_time_ms>=%s ORDER BY id''',
-              (acct['region'], acct['profile_id'], entity_type, entity_id, now_ms() - 900000))
-    return [loads(r['platform_event']) for r in c.fetchall()]

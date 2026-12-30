@@ -1,10 +1,10 @@
-"""统一历史：页面仅读本地，平台采集按范围、可续传且不覆盖ERP原始证据。"""
+"""广告历史只读本地。仅显式手动补查访问平台。"""
 import re
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-
-from services.advertising.history import repository as repo
+from services.incident_center.business import sync_result
+from services.advertising.history import manual, repository as repo
 from services.advertising import display as ads_display
 from services.advertising import scope as identities
 
@@ -21,13 +21,9 @@ CATEGORIES = {
 }
 
 
-def context(params, allow_shop=False):
+def context(params):
     acct = repo.account(params.get('shop_id'))
     scope = params.get('scope') or ('group' if params.get('ad_group_id') else 'campaign')
-    if scope == 'shop' and allow_shop:
-        if params.get('campaign_id') or params.get('ad_group_id'):
-            raise HistoryError('店铺级历史不能指定活动或组')
-        return {**acct, 'scope': 'shop', 'campaign_id': None, 'ad_group_id': None}
     try:
         identity = identities.context(acct['shop_id'], params.get('campaign_id'), params.get('ad_group_id'), scope)
     except identities.NegativeError as exc:
@@ -50,24 +46,59 @@ def _date(value, label, display_tz=DISPLAY_TZ):
         raise HistoryError(f'{label} 须为有效YYYY-MM-DD日期') from None
 
 
-def query(params, now=None):
-    ctx = context(params)
+def _dates(params, now, *, manual_request=False):
     tz_name = params.get('timezone') or 'Asia/Shanghai'
     if tz_name not in QUERY_TIMEZONES:
         raise HistoryError('历史时区无效')
     display_tz = ZoneInfo(tz_name)
     today = (now or datetime.now(timezone.utc)).astimezone(display_tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    if manual_request and (not params.get('start_date') or not params.get('end_date')):
+        raise HistoryError('请选择补查日期')
     start = _date(params.get('start_date') or (today - timedelta(days=89)).strftime('%Y-%m-%d'), '开始日期', display_tz)
     end = _date(params.get('end_date') or today.strftime('%Y-%m-%d'), '结束日期', display_tz)
     if start > end or end > today:
         raise HistoryError('日期范围无效，结束日期不能晚于今天')
+    if manual_request and (end-start > timedelta(days=6) or start < today-timedelta(days=89)):
+        raise HistoryError('请在最近90天内选择最多7个自然日')
+    return tz_name, int(start.timestamp()*1000), int((end+timedelta(days=1)).timestamp()*1000)-1
+
+
+def sync_scope(params):
+    ctx = context(params)
+    now = datetime.now(timezone.utc)
+    tz, lo, hi = _dates(params, now, manual_request=True)
+    kind = params.get('entity_type')
+
+    def observe(error=None):
+        # 同一账户、对象、类型和自然日窗口完整提交后，才能恢复此前同范围告警。
+        sync_result('ads', 'history_manual', '广告历史手动补查未完成', ctx['shop_id'],
+                    error is not None, error=error, market=ctx['marketplace_id'],
+                    scope=(ctx['credential_group_id'], ctx['region'], ctx['profile_id']),
+                    ref=(ctx['campaign_id'], ctx['ad_group_id'], kind, tz, lo, hi))
+
+    try:
+        result = manual.fetch(ctx, kind, lo, min(hi, int(now.timestamp() * 1000)))
+    except Exception as exc:
+        if isinstance(exc, HistoryError) and exc.code < 500:
+            raise
+        observe(exc)
+        failure = exc if isinstance(exc, HistoryError) else HistoryError(
+            '平台历史补查未完成，请刷新本地记录后核对', 502)
+        failure.incident_observed = True
+        raise failure from None
+    observe()
+    return result
+
+
+def query(params, now=None):
+    ctx = context(params)
+    tz_name, lo, hi = _dates(params, now)
     page = _integer(params.get('page', 1), '页码')
     size = _integer(params.get('page_size', 50), '每页条数')
     if size not in (20, 50, 100, 200) or not 1 <= page <= 100000:
         raise HistoryError('分页范围无效')
-    where = ['region=%s', 'profile_id=%s', 'campaign_id=%s', 'merged_into_id IS NULL', 'event_time_ms BETWEEN %s AND %s']
-    args = [ctx['region'], ctx['profile_id'], str(ctx['campaign_id']), int(start.timestamp()*1000),
-            int((end + timedelta(days=1)).timestamp()*1000)-1]
+    where = ['shop_id=%s', 'marketplace_id=%s', 'credential_group_id=%s', 'region=%s', 'profile_id=%s', 'campaign_id=%s', 'merged_into_id IS NULL', 'event_time_ms BETWEEN %s AND %s']
+    args = [ctx['shop_id'], ctx['marketplace_id'], ctx['credential_group_id'], ctx['region'], ctx['profile_id'], str(ctx['campaign_id']), lo, hi]
     if ctx['scope'] == 'group':
         where.append('ad_group_id=%s'); args.append(str(ctx['ad_group_id']))
     # 活动历史的后台口径不包含广告组内事件，但包含活动级否定投放。
@@ -104,11 +135,6 @@ def query(params, now=None):
         c.execute('SELECT * FROM amazon_ads_history WHERE '+' AND '.join(where)+
                   ' ORDER BY event_time_ms DESC,id DESC LIMIT %s OFFSET %s', args+[size, (page-1)*size])
         rows = c.fetchall()
-        c.execute('SELECT * FROM amazon_ads_history_sync WHERE region=%s AND profile_id=%s AND '
-                  "((scope=%s AND scope_id=%s) OR scope='shop')", (ctx['region'], ctx['profile_id'], ctx['scope'], repo.scope_key(ctx)))
-        states = c.fetchall()
-        from services.advertising.history.jobs import projection
-        collection = projection(c, ctx, repo.now_ms())
     output = []
     for row in rows:
         output.append({
@@ -123,20 +149,5 @@ def query(params, now=None):
             'error_message': row['error_message'], 'local_before': repo.loads(row['local_before']),
             'local_after': repo.loads(row['local_after']), 'audit_context': repo.loads(row.get('audit_context_json'))})
         output[-1]['display'] = ads_display.history_display(output[-1], tz_name)
-    success = max([s['last_success_ms'] or 0 for s in states] or [0])
-    state = max(states, key=lambda s: max(s['last_attempt_ms'] or 0, s['dirty_since_ms'] or 0), default=None)
-    status = state['status'] if state else 'never'
-    if state and state['dirty_since_ms'] and state['dirty_since_ms'] > success and status == 'success':
-        status = 'pending'
     return {'list': output, 'total': total, 'page': page, 'page_size': size, 'scope': ctx['scope'], 'view': view,
-            'last_success_ms': success or None, 'sync_state': status,
-            'sync_error': state['error_message'] if state else '', 'source': 'local', 'timezone': tz_name,
-            'collection': collection}
-
-
-def sync_scope(params, budget=25):
-    """兼容原接口，只登记近期补采；网络消费由独立cron统一限速处理。"""
-    from services.advertising.history.jobs import request_scope
-    return request_scope(context(params, allow_shop=True))
-
-
+            'source': 'local', 'timezone': tz_name}

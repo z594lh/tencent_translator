@@ -136,7 +136,7 @@ def list_auto_targets():
 
 
 # =================================================================
-#  前端路由 — 更改历史（本地查询，显式刷新采集平台）
+#  前端路由 — 更改历史（本地查询，手动补查才访问平台）
 # =================================================================
 
 @advertising_manage_bp.route('/history', methods=['GET'])
@@ -164,9 +164,11 @@ def sync_change_history():
         data = ads_history.sync_scope(body)
         return jsonify({'status': 'success', 'data': data})
     except ads_history.HistoryError as exc:
+        if getattr(exc, 'incident_observed', False):
+            g.incident_observed = True
         return jsonify({'status': 'error', 'message': str(exc)}), exc.code
     except Exception:
-        return jsonify({'status': 'error', 'message': '历史采集未启动，请核对迁移或稍后重试，原记录保留'}), 502
+        return jsonify({'status': 'error', 'message': '平台历史补查未完成，请刷新本地记录后核对'}), 502
 
 
 # =================================================================
