@@ -1,118 +1,56 @@
-"""
-通知处理器：负责将业务事件转换为企业微信消息
-所有 @on 装饰器在模块导入时自动注册到 dispatcher
-"""
-from datetime import datetime, timedelta, timezone
-from services.notifications.events import on
+"""把已提交的订单和库存变化格式化为企业微信通知。"""
+import logging
+
+from core.database import transaction
 from integrations.wecom import send_markdown
-from services.shops.repository import get_shop_by_id
-from core.database import get_db_connection
+from services.business_reports.calendar import ORDER_STORAGE
 
 
-def _shop_label(shop_id: int) -> str:
-    shop = get_shop_by_id(shop_id)
-    return shop['shop_name'] if shop else f"店铺#{shop_id}"
-
-
-def _to_pdt(iso_str: str) -> str:
-    """将 UTC ISO 时间字符串转为太平洋夏令时 (PDT) 格式显示"""
-    if not iso_str:
-        return '-'
+def _product_names(items):
+    """中文名为可选展示字段。按 SKU 和 ASIN 同时匹配，查询失败仍可发送原 SKU。"""
+    pairs = tuple({(item['seller_sku'], item['asin']) for item in items})
+    if not pairs:
+        return {}
     try:
-        s = iso_str.replace('Z', '+00:00')
-        utc_dt = datetime.fromisoformat(s)
-        pdt_dt = utc_dt.astimezone(timezone(timedelta(hours=-7)))
-        return pdt_dt.strftime('%Y-%m-%d %H:%M:%S PDT')
-    except (ValueError, TypeError):
-        return iso_str
+        with transaction() as cur:
+            cur.execute("""SELECT seller_sku, asin, product_name FROM products
+                           WHERE (seller_sku, asin) IN %s""", (pairs,))
+            return {(r['seller_sku'], r['asin']): (r['product_name'] or '').strip()
+                    for r in cur.fetchall()}
+    except Exception as exc:
+        logging.getLogger(__name__).warning('通知中文名查询失败，使用 SKU %s', type(exc).__name__)
+        return {}
 
 
-def _get_product_cn_name(cursor, seller_sku: str) -> str:
-    """根据 seller_sku 查询 products 表获取中文 product_name"""
-    cursor.execute(
-        "SELECT product_name FROM products WHERE seller_sku = %s LIMIT 1",
-        (seller_sku,)
+def on_inventory_stock_changed(shop: str, sku: str, asin: str,
+                               product_name: str, old_qty: int, new_qty: int):
+    if not (old_qty == 0 < new_qty or new_qty == 0 < old_qty):
+        return True
+    cn = _product_names([{'seller_sku': sku, 'asin': asin}]).get((sku, asin))
+    name = f"{cn}-{product_name}" if cn else product_name or sku
+    title = "🟢 库存恢复" if new_qty else "🔴 库存断货"
+    return send_markdown(
+        f"## {title}\n"
+        f"> 店铺：**{shop}**\n"
+        f"> SKU：`{sku}`\n"
+        f"> ASIN：`{asin}`\n"
+        f"> 商品：{name}\n"
+        f"> 可售库存：{old_qty} → **{new_qty}**"
     )
-    row = cursor.fetchone()
-    return (row['product_name'] or '').strip() if row else ''
 
 
-# ==================== 库存通知 ====================
-
-@on('inventory_stock_changed')
-def on_inventory_stock_changed(shop_id: int, sku: str, asin: str,
-                                product_name: str, old_qty: int, new_qty: int):
-    shop = _shop_label(shop_id)
-
-    cn_name = ''
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cn_name = _get_product_cn_name(cursor, sku)
-    except Exception:
-        pass
-    finally:
-        conn.close()
-
-    if cn_name:
-        name = f"{cn_name}-{product_name}"
-    else:
-        name = product_name or sku
-
-    if old_qty == 0 and new_qty > 0:
-        send_markdown(
-            f"## \U0001f7e2 库存恢复\n"
-            f"> 店铺：**{shop}**\n"
-            f"> SKU：`{sku}`\n"
-            f"> ASIN：`{asin}`\n"
-            f"> 商品：{name}\n"
-            f"> 可售库存：0 → **{new_qty}**"
-        )
-    elif old_qty > 0 and new_qty == 0:
-        send_markdown(
-            f"## \U0001f534 库存断货\n"
-            f"> 店铺：**{shop}**\n"
-            f"> SKU：`{sku}`\n"
-            f"> ASIN：`{asin}`\n"
-            f"> 商品：{name}\n"
-            f"> 可售库存：{old_qty} → **0**"
-        )
-
-
-# ==================== 订单通知 ====================
-
-@on('order_new')
-def on_order_new(shop_id: int, order_id: str, order_status: str,
-                 buyer_name: str, purchase_date: str, item_count: int):
-    shop = _shop_label(shop_id)
-
-    pdt_time = _to_pdt(purchase_date)
-
-    sku_lines = ''
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT oi.seller_sku, COALESCE(oi.quantity_shipped, oi.quantity_ordered, 1) AS qty
-                FROM amazon_order_items oi
-                WHERE oi.amazon_order_id = %s AND oi.shop_id = %s
-            """, (order_id, shop_id))
-            items = cursor.fetchall()
-            if items:
-                sku_parts = []
-                for item in items:
-                    sku = item['seller_sku'] or ''
-                    qty = int(item['qty'] or 1)
-                    cn = _get_product_cn_name(cursor, sku)
-                    if cn:
-                        sku_parts.append(f"{sku}-{cn}*{qty}")
-                    else:
-                        sku_parts.append(f"{sku}*{qty}")
-                sku_lines = ', '.join(sku_parts)
-    except Exception:
-        pass
-    finally:
-        conn.close()
+def on_order_new(shop, order_id, order_status, buyer_name, purchase_date, zone, lines):
+    # 复用本次提交的明细。待发货时已发货量通常为零，通知按订购数量展示。
+    local_time = purchase_date.replace(tzinfo=ORDER_STORAGE).astimezone(zone).strftime('%Y-%m-%d %H:%M:%S %Z')
+    item_count = sum(item['quantity_ordered'] for item in lines)
+    names = _product_names(lines)
+    parts = []
+    for item in lines:
+        sku = item['seller_sku']
+        cn = names.get((sku, item['asin']))
+        label = f"{sku}-{cn}" if cn else sku
+        parts.append(f"{label}*{item['quantity_ordered']}")
+    sku_lines = ', '.join(parts)
 
     msg = (
         f"## \U0001f4e6 新订单\n"
@@ -120,19 +58,17 @@ def on_order_new(shop_id: int, order_id: str, order_status: str,
         f"> 订单号：`{order_id}`\n"
         f"> 状态：{order_status}\n"
         f"> 买家：{buyer_name or '-'}\n"
-        f"> 时间：{pdt_time}\n"
+        f"> 时间：{local_time}\n"
         f"> 商品数：{item_count} 件"
     )
     if sku_lines:
         msg += f"\n> SKU 明细：{sku_lines}"
 
-    send_markdown(msg)
+    return send_markdown(msg)
 
 
-@on('order_cancelled')
-def on_order_cancelled(shop_id: int, order_id: str, buyer_name: str):
-    shop = _shop_label(shop_id)
-    send_markdown(
+def on_order_cancelled(shop: str, order_id: str, buyer_name: str):
+    return send_markdown(
         f"## \u274c 订单取消\n"
         f"> 店铺：**{shop}**\n"
         f"> 订单号：`{order_id}`\n"
@@ -142,10 +78,8 @@ def on_order_cancelled(shop_id: int, order_id: str, buyer_name: str):
 
 # ==================== 库存周转通知 ====================
 
-@on('inventory_turnover_warning')
-def on_inventory_turnover_warning(shop_id: int, period: str, warnings: list):
-    warnings.sort(key=lambda x: x['turnover_days'])
-    shop = _shop_label(shop_id)
+def on_inventory_turnover_warning(shop: str, period: str, warnings: list):
+    warnings = sorted(warnings, key=lambda x: x['turnover_days'])
     lines = [f"## 库存周转预警（按现货及各商品策略）\n"]
     lines.append(f"> 店铺：**{shop}**  |  日期: {period}  |  预警SKU: {len(warnings)} 个\n")
     for w in warnings:
@@ -158,4 +92,4 @@ def on_inventory_turnover_warning(shop_id: int, period: str, warnings: list):
             f"  | 含计划数量: {w.get('total_available', w['current_stock'])}"
         )
     content = "\n".join(lines)
-    send_markdown(content)
+    return send_markdown(content)

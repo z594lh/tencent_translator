@@ -21,7 +21,6 @@ from datetime import datetime, timedelta
 from services.business_reports import calendar, changes
 from core.database import get_db_connection
 from core.time import local_timestamp as _now_str
-import services.notifications.handlers  # noqa: F401 注册事件处理器
 
 
 def run_daily(start=None, end=None):

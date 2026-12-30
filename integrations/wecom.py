@@ -18,10 +18,6 @@ def send_text(content: str, mentioned_list: list = None, mentioned_mobile_list: 
     :param mentioned_mobile_list: 要@的成员手机号列表
     :return: 是否发送成功
     """
-    if not WEBHOOK_URL:
-        print("WeCom webhook URL 未配置，跳过通知")
-        return False
-
     body = {
         "msgtype": "text",
         "text": {
@@ -33,45 +29,28 @@ def send_text(content: str, mentioned_list: list = None, mentioned_mobile_list: 
     if mentioned_mobile_list:
         body["text"]["mentioned_mobile_list"] = mentioned_mobile_list
 
-    try:
-        resp = requests.post(WEBHOOK_URL, json=body, timeout=10)
-        result = resp.json()
-        if result.get("errcode") == 0:
-            return True
-        else:
-            print(f"企业微信通知发送失败，错误码 {result.get('errcode')}")
-            return False
-    except Exception as e:
-        print(f"企业微信通知异常: {type(e).__name__}")
-        return False
+    return _send(body)
 
 
 def send_markdown(content: str) -> bool:
-    """
-    发送Markdown消息到企业微信群。
+    return _send({"msgtype": "markdown", "markdown": {"content": content}})
 
-    :param content: Markdown格式文本
-    :return: 是否发送成功
-    """
+
+def _send(body: dict) -> bool:
+    """仅确认企业微信成功回执，日志不包含机器人地址、消息或原始响应。"""
     if not WEBHOOK_URL:
-        print("WeCom webhook URL 未配置，跳过通知")
+        print("企业微信机器人未配置，跳过通知")
         return False
-
-    body = {
-        "msgtype": "markdown",
-        "markdown": {
-            "content": content
-        }
-    }
-
     try:
         resp = requests.post(WEBHOOK_URL, json=body, timeout=10)
-        result = resp.json()
-        if result.get("errcode") == 0:
-            return True
+        resp.raise_for_status()
+        code = resp.json().get("errcode")
+        if type(code) is int:
+            if code == 0:
+                return True
+            print(f"企业微信通知发送失败，错误码 {code}")
         else:
-            print(f"企业微信通知发送失败: {result}")
-            return False
-    except Exception as e:
-        print(f"企业微信通知异常: {e}")
-        return False
+            print("企业微信通知缺少有效回执")
+    except Exception as exc:
+        print(f"企业微信通知异常 {type(exc).__name__}")
+    return False

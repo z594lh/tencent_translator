@@ -45,8 +45,6 @@ from blueprints.sellersprite_keywords import sellersprite_bp
 from blueprints.sellersprite_competitors import competitors_bp
 from blueprints.sellersprite_keyword_web import sellersprite_web_bp
 
-import services.notifications.handlers
-
 # 访问日志目录（相对于 WorkingDirectory，保持现有部署行为）
 from core.access_log import LOG_DIR, log_request, log_response
 

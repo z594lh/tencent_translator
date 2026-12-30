@@ -9,7 +9,6 @@ load_dotenv(os.path.join(PROJECT_ROOT, '.env'), override=True)
 
 from core.time import local_timestamp as _now_str
 from services.shops.repository import get_all_active_shops
-import services.notifications.handlers
 
 
 def run():

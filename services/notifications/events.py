@@ -1,42 +1,39 @@
-"""
-轻量级事件分发器
-进程内同步调用，零外部依赖，零异步开销
-适用于低资源服务器，性能等同于直接函数调用
-"""
-from typing import Callable
-
-_listeners: dict[str, list[Callable]] = {}
+"""进程内通知。所有业务入口共用同一份明确的事件映射。"""
+from services.incident_center import report
+from . import handlers
 
 
-def on(event: str):
-    """装饰器：注册事件监听器
-
-    @on('order_new')
-    def handle_order_new(**kwargs): ...
-    """
-    def decorator(func: Callable):
-        _listeners.setdefault(event, []).append(func)
-        return func
-    return decorator
+_HANDLERS = {
+    'order_new': handlers.on_order_new,
+    'order_cancelled': handlers.on_order_cancelled,
+    'inventory_stock_changed': handlers.on_inventory_stock_changed,
+    'inventory_turnover_warning': handlers.on_inventory_turnover_warning,
+}
 
 
-def fire(event: str, **kwargs):
-    """触发事件，同步调用所有监听器
+def listener_count(event=None):
+    if event is None:
+        return len(_HANDLERS)
+    return int(callable(_HANDLERS.get(event)))
 
-    每个监听器的异常被独立捕获，不会影响其他监听器或调用方。
-    """
-    handlers = _listeners.get(event, [])
-    if not handlers:
-        return
-    for handler in handlers:
+
+def fire(event, *, shop_id, market, scope, **data):
+    """业务提交后调用。发送结果未知时留给人工核对，不自动重发。"""
+    handler = _HANDLERS.get(event)
+    error = None
+    if not callable(handler):
+        reason, title = 'handler_missing', '企业微信通知缺少处理器'
+    else:
         try:
-            handler(**kwargs)
-        except Exception as e:
-            print(f"[NotificationDispatcher] 事件 {event} 处理器 {handler.__name__} 异常: {e}")
+            if handler(**data) is True:
+                return
+            reason, title = 'delivery_unconfirmed', '企业微信通知发送未确认'
+        except Exception as exc:
+            error = exc
+            reason, title = 'handler_failed', '企业微信通知处理失败'
 
-
-def listener_count(event: str = None) -> int:
-    """返回监听器数量，用于调试"""
-    if event:
-        return len(_listeners.get(event, []))
-    return sum(len(v) for v in _listeners.values())
+    # 只传事件标识及排查所需的业务编号，不传消息、买家信息和平台响应。
+    ref = data.get('order_id') or data.get('sku') or data.get('period')
+    report('notifications', reason, title, shop_id=shop_id, market=market, scope=scope,
+           feature=event, ref=ref, stage=event, error=error, order_id=data.get('order_id'),
+           sku=data.get('sku'), asin=data.get('asin'), day=data.get('period'))

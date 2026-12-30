@@ -25,7 +25,7 @@ def rebuild(sid):
             unit = unit.quantize(Decimal(".00000001"),rounding=ROUND_HALF_UP)
             r.update(unit_cost=unit,inventory_value=unit*r['current_stock'],cost_complete=int(bool(complete)))
             if r['stock_status'] in ('out_of_stock','warning') and r['avg_daily_sales']>0:
-                warnings.append(r)
+                warnings.append(dict(r, shop_name=a.name, market=a.market, binding_key=a.scope))
         cur.execute('DELETE FROM inventory_turnover WHERE shop_id=%s',(sid,))
         columns = ','.join(FIELDS)
         values = ','.join(['%s']*(len(FIELDS)+2))

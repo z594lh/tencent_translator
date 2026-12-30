@@ -35,7 +35,7 @@ def _page(a, raw, result):
         sync_result('orders','incomplete','订单数据不完整，已保留原记录并安排复查',
                     a.id,oid in failed,scope=a.scope,market=a.market,ref=oid,
                     order_id=oid,reason=failed.get(oid))
-    dispatch(events)
+    dispatch(events, a)
 
 
 def _run(a,mode,since,until,oid,statuses,result):

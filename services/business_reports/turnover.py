@@ -25,7 +25,10 @@ def generate_inventory_turnover(shop_id=None, *, notify=True):
         if log_id:
             _log_generation_end(log_id, 'success', count)
         if notify and warnings:
-            fire('inventory_turnover_warning', shop_id=sid, period=str(warnings[0]['sales_end']), warnings=warnings)
+            first = warnings[0]
+            fire('inventory_turnover_warning', shop_id=sid, shop=first['shop_name'],
+                 market=first['market'], scope=first['binding_key'],
+                 period=str(first['sales_end']), warnings=warnings)
     if failed:
         raise RuntimeError('以下店铺库存周转未更新，请检查生成日志：'+','.join(failed))
     return {"status":"success", "affected_rows":total, "shops_processed":len(shops)}

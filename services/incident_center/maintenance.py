@@ -5,7 +5,7 @@ import os
 from threading import Event, Thread
 
 from core.database import transaction
-from . import _connect
+from . import _connect, report
 
 log = logging.getLogger(__name__)
 
@@ -40,9 +40,15 @@ def notify(send):
             WHERE id IN %s""",(lease,tuple(r['id'] for r in alerts)))
     lines = [f"#{r['id']} {r['module']} / {r['code']} · "+(f"店铺 {r['shop_id']}" if r['shop_id'] else '系统')
              for r in alerts]
-    ok = send('ERP 严重异常，请查看系统 · 异常处理中心\n'+'\n'.join(lines))
+    try:
+        ok = send('ERP 严重异常，请查看系统 · 异常处理中心\n'+'\n'.join(lines))
+    except Exception:
+        ok = False
     if not ok:
         log.warning('异常中心企业微信发送未确认，保留页面记录')
+        # 只记普通警告，不能让通知通道故障递归触发严重异常通知。
+        report('notifications', 'alert_unconfirmed', '严重异常的企业微信通知发送未确认',
+               level='warning', stage='incident_alert', ref=tuple(sorted(r['id'] for r in alerts)))
     with transaction(write=True,connect=_connect) as cur:
         cur.execute("""UPDATE system_incidents SET notify_at=NULL WHERE notify_at=%s
             AND id IN %s AND (%s OR attempts>=3)""",(lease,tuple(r['id'] for r in alerts),bool(ok)))

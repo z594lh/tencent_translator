@@ -69,5 +69,5 @@ def sync(shop_id, seller_skus=None, start_date_time=None):
             dict(code='sku_missing',title='全量库存未返回在管商品',ref=sku,sku=sku,job_id=run)
             for sku in missing],shop_id=shop_id,market=a.market,scope=a.scope)
     for event in events:
-        fire('inventory_stock_changed',**event)
+        fire('inventory_stock_changed', market=a.market, scope=a.scope, shop=a.name, **event)
     return dict(run_id=run,synced_count=len(rows),total_fetched=len(rows),pages=pages,missing_count=len(missing))
