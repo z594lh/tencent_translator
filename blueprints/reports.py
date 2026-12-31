@@ -49,13 +49,13 @@ from services.business_reports.generation import generate_yesterday_reports
 
 from services.storage_fees import breakdown
 from services.advertising.reports import details
-from services.advertising.reports import summary
+from services.advertising.reports import summary, hierarchy
 from services.business_reports import logs
 from services.business_reports import imports
 from services.business_reports import sales_queries
 from services.business_reports import turnover_queries
 from services.business_reports import profit_queries
-from services.business_reports import overview
+from services.business_reports import overview, portfolio
 
 from services.storage_fees.breakdown import _require_shop_id_from_args
 
@@ -235,6 +235,13 @@ def storage_cost_sync():
         return jsonify({'status': 'error', 'message': str(error)}), 400
 
 
+@reports_bp.get('/reports/business/workspace')
+@login_required
+@permission_required('reports:page')
+def business_workspace():
+    return jsonify(status='success', data=portfolio.workspace(request.args))
+
+
 @reports_bp.route('/reports/business', methods=['GET'])
 @login_required
 @permission_required('reports:page')
@@ -377,6 +384,13 @@ def import_refund_records():
 @permission_required('reports:page')
 def list_generation_logs():
     return logs.list_generation_logs(request.args)
+
+
+@reports_bp.get('/reports/advertising/workspace')
+@login_required
+@permission_required('reports_advertising:page')
+def advertising_workspace():
+    return jsonify(status='success', data=hierarchy.workspace(request.args))
 
 
 @reports_bp.route('/reports/advertising', methods=['GET'])

@@ -102,8 +102,10 @@ def catalog_by_scope(cur,scopes, *, include_history=False):
     return list(cur.fetchall())
 
 
-def load(cur,a):
-    rows = catalog(cur,a)
+def load(cur,a, *, rows=None):
+    # 报表可先按授权范围批量加载商品并缩小候选集。原任务仍以完整店铺为输入。
+    if rows is None:
+        rows = catalog(cur,a)
     if not rows:
         return []
     policies = settings.policies(cur,a)

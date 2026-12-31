@@ -31,22 +31,28 @@ def supported(a):
     return bool(a and a.market=='ATVPDKIKX0DER' and a.currency=='USD' and a.zone==US_ZONE)
 
 
-def overview(cur, shop_id=None):
+def overview(cur, shop_id=None, *, stores=None):
     result = []
     now = datetime.now(timezone.utc)
-    for sid,name,a in accounts(cur):
-        if shop_id and sid!=shop_id:
-            continue
+    available = ([(s,a.name,a) for s,a in stores.items()] if stores is not None else
+                 [(sid,name,a) for sid,name,a in accounts(cur) if not shop_id or sid==shop_id])
+    valid = [a for _,_,a in available if supported(a)]
+    cutoff = closed_day(US_ZONE,now)
+    if valid:
+        cur.execute("""SELECT shop_id,MAX(report_date) latest FROM report_business
+            WHERE shop_id IN %s AND report_type='daily' AND report_date<=%s GROUP BY shop_id""",
+            (tuple(a.id for a in valid),cutoff))
+        dates = {r['shop_id']:r['latest'] for r in cur.fetchall()}
+        cur.execute("""SELECT scope_id,COUNT(*) n, SUM(attempts>0) failures
+            FROM amazon_finance_report_queue WHERE scope_id IN %s AND report_date<=%s GROUP BY scope_id""",
+            (tuple(a.scope for a in valid),cutoff))
+        queue = {r['scope_id']:r for r in cur.fetchall()}
+    for sid,name,a in available:
         if not supported(a):
             result.append(dict(shop_id=sid,name=name,unsupported=True))
             continue
-        cutoff = closed_day(a.zone,now)
-        cur.execute("""SELECT MAX(report_date) latest FROM report_business
-            WHERE shop_id=%s AND report_type='daily' AND report_date<=%s""",(sid,cutoff))
-        latest = cur.fetchone()['latest']
-        cur.execute("""SELECT COUNT(*) n, COALESCE(SUM(attempts>0),0) failures
-            FROM amazon_finance_report_queue WHERE scope_id=%s AND report_date<=%s""",(a.scope,cutoff))
-        pending = cur.fetchone()
+        latest = dates.get(sid)
+        pending = queue.get(a.scope, dict(n=0, failures=0))
         local = now.astimezone(a.zone)
         close = datetime.combine(cutoff+2*DAY,time.min,a.zone).astimezone(BJ)
         result.append(dict(shop_id=sid,name=name,zone=a.zone.key,local=local.strftime('%Y-%m-%d %H:%M'),

@@ -17,27 +17,28 @@ def list_generation_logs(query_args):
 
         conn = get_db_connection()
         try:
-            where_clauses = [shop_scope().condition('shop_id')]
+            where_clauses = [shop_scope().condition('l.shop_id')]
             params = []
             if report_type:
                 where_clauses.append("report_type = %s")
                 params.append(report_type)
             if status:
-                where_clauses.append("status = %s")
+                where_clauses.append("l.status = %s")
                 params.append(status)
 
             where_sql = "WHERE " + " AND ".join(where_clauses) if where_clauses else ""
 
             with conn.cursor() as cursor:
-                cursor.execute(f"SELECT COUNT(*) AS total FROM report_generation_log {where_sql}", params)
+                cursor.execute(f"SELECT COUNT(*) AS total FROM report_generation_log l {where_sql}", params)
                 total = cursor.fetchone()['total']
 
             offset = (page - 1) * page_size
             with conn.cursor() as cursor:
                 cursor.execute(f"""
-                    SELECT * FROM report_generation_log
+                    SELECT l.*,s.shop_name,s.marketplace_id FROM report_generation_log l
+                    LEFT JOIN amazon_shops s ON s.id=l.shop_id
                     {where_sql}
-                    ORDER BY started_at DESC
+                    ORDER BY l.started_at DESC,l.id DESC
                     LIMIT %s OFFSET %s
                 """, params + [page_size, offset])
                 rows = cursor.fetchall()
@@ -53,6 +54,5 @@ def list_generation_logs(query_args):
             })
         finally:
             conn.close()
-    except Exception as e:
-        print(f"[list_generation_logs] error: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+    except Exception:
+        return {"status": "error", "message": "报表日志查询失败"}, 500

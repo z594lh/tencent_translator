@@ -90,7 +90,7 @@ def list_business_reports(query_args):
                             SUM(ad_cost) AS ad_cost,
                             SUM(refund_amount) AS refund_amount,
                             SUM(total_cost) AS total_cost,
-                            SUM(sku_count) AS sku_count,
+                            {group_expr} AS period_key,
                             CASE WHEN SUM(total_sales) > 0 THEN SUM(gross_profit) / SUM(total_sales) * 100 ELSE 0 END AS profit_margin
                         FROM report_business
                         {where_sql}
@@ -99,6 +99,18 @@ def list_business_reports(query_args):
                         LIMIT %s OFFSET %s
                     """, params + [page_size, offset])
                     rows = cursor.fetchall()
+                    # 日报金额不与明细联表。动销只在本页已生成的店铺日报范围内去重。
+                    if rows:
+                        cursor.execute(f"""
+                            SELECT b.period_key, COUNT(DISTINCT b.shop_id,BINARY p.sku) AS n
+                            FROM (SELECT shop_id,report_date,{group_expr} AS period_key
+                                  FROM report_business {where_sql} AND {group_expr} IN %s) b
+                            JOIN sku_profit p ON p.shop_id=b.shop_id AND p.report_date=b.report_date
+                            WHERE p.sales_qty>0 GROUP BY b.period_key
+                        """, params + [tuple(row['period_key'] for row in rows)])
+                        counts = {r['period_key']:r['n'] for r in cursor.fetchall()}
+                        for row in rows:
+                            row['sku_count'] = counts.get(row.pop('period_key'), 0)
 
                 return ({
                     "status": "success",
@@ -182,13 +194,13 @@ def business_summary(query_args):
                         SUM(total_sales) AS sum_sales,
                         SUM(total_cost) AS sum_total_cost,
                         SUM(gross_profit) AS sum_gross_profit,
-                        AVG(gross_profit_rate) AS avg_gross_profit_rate,
+                        CASE WHEN SUM(total_sales)>0 THEN SUM(gross_profit)/SUM(total_sales) ELSE 0 END AS avg_gross_profit_rate,
                         SUM(headway_cost) AS sum_headway_cost,
-                        AVG(headway_ratio) AS avg_headway_ratio,
+                        CASE WHEN SUM(total_sales)>0 THEN SUM(headway_cost)/SUM(total_sales) ELSE 0 END AS avg_headway_ratio,
                         SUM(order_count) AS sum_orders,
                         SUM(ad_cost) AS sum_ad_cost,
                         SUM(refund_amount) AS sum_refund,
-                        AVG(refund_rate) AS avg_refund_rate,
+                        CASE WHEN SUM(total_sales)>0 THEN SUM(refund_amount)/SUM(total_sales) ELSE 0 END AS avg_refund_rate,
                         SUM(fba_fees) AS sum_fba_fees,
                         SUM(platform_fees) AS sum_platform_fees,
                         SUM(product_cost) AS sum_product_cost
@@ -296,9 +308,9 @@ def business_trend(query_args):
                     SELECT {time_col},
                         SUM(total_sales) AS total_sales,
                         SUM(gross_profit) AS gross_profit,
-                        AVG(gross_profit_rate) AS gross_profit_rate,
+                        CASE WHEN SUM(total_sales)>0 THEN SUM(gross_profit)/SUM(total_sales) ELSE 0 END AS gross_profit_rate,
                         SUM(headway_cost) AS headway_cost,
-                        AVG(headway_ratio) AS headway_ratio,
+                        CASE WHEN SUM(total_sales)>0 THEN SUM(headway_cost)/SUM(total_sales) ELSE 0 END AS headway_ratio,
                         SUM(ad_cost) AS ad_cost,
                         SUM(order_count) AS order_count
                     FROM report_business

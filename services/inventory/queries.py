@@ -1,6 +1,7 @@
 """库存工作台。先筛选并全局排序，分页后再返回展示字段。"""
 from services.permissions.shop_scope import current as shop_scope
-from collections import Counter
+from collections import Counter, defaultdict
+from heapq import nsmallest, nlargest
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 
@@ -15,7 +16,7 @@ SORTS = {'unit_cost','last_sale_date','current_stock','inbound_qty','reserved_to
          'researching_total','product_name','sku','sync_time','days_without_sale',
          *(band[0] for band in snapshots.AGE_BANDS)}
 PRIORITY = {'exception':-2,'out_of_stock':0,'warning':1,'slow':2,'normal':3,'history':4}
-REPORT_FIELDS = ('shop_id','shop_name','sku','asin','product_name','current_stock','inbound_qty','total_available',
+REPORT_FIELDS = ('shop_id','shop_name','marketplace_id','sku','asin','product_name','current_stock','inbound_qty','total_available',
                  'avg_daily_sales','sales_7d','sales_30d','cover','stock_status','last_sale_date','days_without_sale',
                  'suggested_replenish','unit_cost','inventory_value','cost_time')
 
@@ -71,13 +72,20 @@ def _params(args):
 def _page(rows,args,default_order):
     page,size = _params(args)
     sort = args.get('sort')
-    if sort:
-        descending = args.get('direction')=='desc'
-        rows.sort(key=lambda r:(r.get(sort) is not None if descending else r.get(sort) is None,r.get(sort)),
-                  reverse=descending)
+    descending = bool(sort and args.get('direction')=='desc')
+    def order(row):
+        if not sort:
+            return default_order(row)
+        value = row.get(sort)
+        return (value is not None if descending else value is None, value)
+    # 动态补货、库存状态必须先计算，浅分页只选前 N 行，保持相同排序值的原始顺序。
+    limit = page*size
+    if limit*4 < len(rows):
+        top = (nlargest if descending else nsmallest)(limit, rows, key=order)
     else:
-        rows.sort(key=default_order)
-    result = rows[(page-1)*size:page*size]
+        rows.sort(key=order, reverse=descending)
+        top = rows
+    result = top[(page-1)*size:limit]
     for r in result:
         for k in ('amazon_name','product_id','listing_date','receiving_days'):
             r.pop(k,None)
@@ -165,8 +173,8 @@ def _stock_page(cur,scopes,args):
     return dict(**result,counts=counts,totals=totals,owners=owners)
 
 
-def _analysis_rows(cur,a,view,args,inventory):
-    rows = [r for r in metrics.load(cur,a) if _matches(r,args,inventory=inventory)]
+def _analysis_rows(cur,a,view,candidates):
+    rows = metrics.load(cur,a,rows=candidates)
     if not rows:
         return []
     cur.execute("""SELECT sku,asin,unit_cost,updated_at FROM v_inventory_turnover
@@ -206,19 +214,22 @@ def analysis(cur,sid,args,inventory):
     if not inventory and (view!='turnover' or (args.get('sort') and args['sort'] not in REPORT_FIELDS)):
         raise ValueError('仅支持周转报表字段')
     if sid:
-        shops = [sid]
+        shop_scope().require(sid)
+        shops,skipped = {sid:repository.account(cur,sid)},[]
     else:
-        # 新店或换绑后尚无首批库存也要检查同步状态，避免汇总少算一家店而没有提示。
-        cur.execute("SELECT shop_id FROM v_inventory_accounts WHERE status=1 ORDER BY shop_id")
-        shops = [r['shop_id'] for r in cur.fetchall() if shop_scope().allows(r['shop_id'])]
-    rows,stale = [],[]
-    for shop in shops:
-        account = repository.account(cur,shop)
-        state = status(cur,account)
-        if (not state['full_at'] or (datetime.utcnow()-state['full_at']).total_seconds()>10800
-                or (state['latest'] or {}).get('status')=='failed'):
-            stale.append(account.name)
-        rows.extend(_analysis_rows(cur,account,view,args,inventory))
+        shops,skipped = repository.workspace_accounts(cur)
+    scopes = tuple(a.scope for a in shops.values()) or (None,)
+    rows,stale = [],list(skipped)
+    for state in _sync_states(cur,shops,scopes):
+        if (not state.get('full_at') or (datetime.utcnow()-state['full_at']).total_seconds()>10800
+                or state.get('status')=='failed'):
+            stale.append(state['shop_name'])
+    candidates = defaultdict(list)
+    for row in metrics.catalog_by_scope(cur,scopes):
+        if _matches(row,args,inventory=inventory):
+            candidates[row['shop_id']].append(row)
+    for shop in sorted(candidates):
+        rows.extend(_analysis_rows(cur,shops[shop],view,candidates[shop]))
     valid = [r for r in rows if not r['missing_since']]
     counts = Counter(r['stock_status'] for r in valid)
     counts.update(all=len(valid),missing=len(rows)-len(valid))
@@ -254,6 +265,7 @@ def analysis(cur,sid,args,inventory):
         # 仅有报表权限时，只返回原周转报表范围的指标。
         result['list'] = [{k:r.get(k) for k in REPORT_FIELDS} for r in result['list']]
     return dict(**result,counts=dict(counts),totals=totals,distribution=dict(distribution),stale_shops=stale,
+                can_generate_all=shop_scope().admin,
                 sales_dates=sorted({r['sales_end'] for r in valid}),
                 cost_dates=sorted({r['cost_time'].date() for r in valid if r.get('cost_time')}))
 

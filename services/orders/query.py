@@ -3,9 +3,11 @@ from collections import Counter, defaultdict
 from datetime import timezone
 
 from core.database import transaction
+from core.validation import DomainError
 from services.amazon_finance.accounts import accounts
 from services.amazon_finance.queries import TRANSACTION_BUCKET, TRANSACTION_EVENT
 from services.business_reports.calendar import bounds, ORDER_STORAGE, BJ, as_day
+from services.business_reports.portfolio import order_sources
 from .mapper import STATES
 
 JOIN_PRODUCT = """ LEFT JOIN products p ON p.seller_sku=i.seller_sku
@@ -53,13 +55,22 @@ def _scope(stores, args):
     first,last = (args.get(k) for k in ('purchase_date_from','purchase_date_to'))
     if first and last and as_day(first)>as_day(last):
         raise ValueError('无效日期范围')
+    selected = [stores[sid] for sid in sorted(ids) if not sites or stores[sid].market in sites]
+    source = 'amazon_orders o'
     clauses,params = [],[]
-    for sid in sorted(ids):
-        a = stores[sid]
-        if sites and a.market not in sites:
-            continue
+    if 'business_report' in args:
+        sql,params = order_sources(selected,args)
+        source += ' JOIN ('+sql+') r ON r.shop_id=o.shop_id AND r.order_id=o.amazon_order_id'
+    for a in selected:
         clause = 'o.shop_id=%s AND o.marketplace_id=%s'
-        params.extend((sid,a.market))
+        params.extend((a.id,a.market))
+        if 'business_report' not in args and args.get('has_refund') == '1':
+            # 普通订单页沿用财务流水的记账判定。报表跳转只认日报冻结的退款。
+            clause += f""" AND EXISTS (SELECT 1 FROM amazon_finance_events e
+                JOIN amazon_finance_entries l USING(scope_id,transaction_id)
+                WHERE e.scope_id=%s AND e.order_id=o.amazon_order_id COLLATE utf8mb4_bin
+                  AND e.kind='Refund' AND ({TRANSACTION_BUCKET})='booked')"""
+            params.append(a.scope)
         if first:
             clause += ' AND o.purchase_date>=%s'
             params.append(bounds(first,zone=a.zone)[0])
@@ -67,11 +78,11 @@ def _scope(stores, args):
             clause += ' AND o.purchase_date<%s'
             params.append(bounds(last,zone=a.zone)[1])
         clauses.append('('+clause+')')
-    return '('+' OR '.join(clauses)+')' if clauses else '0',params
+    return source, '('+' OR '.join(clauses)+')' if clauses else '0',params
 
 
 def _filters(stores,args):
-    where,params = _scope(stores,args)
+    source,where,params = _scope(stores,args)
     for field,expr in [('amazon_order_id','o.amazon_order_id=%s'),('buyer_name','LOCATE(%s,o.buyer_name)>0'),
                        ('fulfillment','o.fulfillment_channel=%s')]:
         value = args.get(field,'').strip()
@@ -89,7 +100,7 @@ def _filters(stores,args):
             (LOCATE(%s,i.seller_sku)>0 OR LOCATE(%s,i.asin)>0 OR LOCATE(%s,i.title)>0
              OR LOCATE(%s,p.declare_name_cn)>0 OR LOCATE(%s,p.product_name)>0)))"""
         params.extend([key]*6)
-    return where,params
+    return source,where,params
 
 
 def _items(cur,rows,stores):
@@ -183,19 +194,29 @@ def _finance(cur,rows,stores,detail):
 
 
 def read(args, *, oid=None, finance=False, can_sync=False):
+    if args.get('has_refund','') not in ('', '0', '1'):
+        raise ValueError('无效退款筛选')
+    refunded = args.get('has_refund') == '1'
+    if refunded and 'business_report' not in args and not finance:
+        raise DomainError('缺少财务流水查看权限', 403)
     with transaction() as cur:
         stores = _choices(cur)
         page = 1 if oid else max(1,int(args.get('page',1)))
         size = 1 if oid else min(500,max(1,int(args.get('page_size',20))))
         counts = {}
+        source = 'amazon_orders o'
+        columns = COLUMNS
         if oid:
+            columns += EXTRA
             sid = int(args['shop_id'])
             if sid not in stores:
                 raise ValueError('未找到店铺')
             where,params = 'o.shop_id=%s AND o.marketplace_id=%s AND o.amazon_order_id=%s',[sid,stores[sid].market,oid]
         else:
-            where,params = _filters(stores,args)
-            cur.execute('SELECT o.order_status,COUNT(*) n FROM amazon_orders o WHERE '+where+
+            source,where,params = _filters(stores,args)
+            if 'business_report' in args and refunded:
+                columns += ',r.refund AS report_refund'
+            cur.execute('SELECT o.order_status,COUNT(*) n FROM '+source+' WHERE '+where+
                         ' GROUP BY o.order_status',tuple(params))
             counts = {r['order_status'] or 'Unknown':r['n'] for r in cur.fetchall()}
             status = args.get('order_status','')
@@ -204,7 +225,7 @@ def read(args, *, oid=None, finance=False, can_sync=False):
                     raise ValueError('无效状态')
                 where += ' AND o.order_status=%s'
                 params.append(status)
-        sql = 'SELECT '+COLUMNS+(EXTRA if oid else '')+' FROM amazon_orders o WHERE '+where
+        sql = 'SELECT '+columns+' FROM '+source+' WHERE '+where
         cur.execute(sql+' ORDER BY o.purchase_date DESC,o.shop_id DESC,o.amazon_order_id DESC LIMIT %s OFFSET %s',
                     tuple(params+[size,0 if oid else (page-1)*size]))
         rows = list(cur.fetchall())

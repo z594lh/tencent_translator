@@ -3,10 +3,11 @@ from services.permissions.shop_scope import current as shop_scope
 from datetime import datetime, timedelta
 from decimal import Decimal
 from core.database import get_db_connection
-from services.business_reports import calendar, checks, changes
+from services import incident_center
+from services.business_reports import calendar, periods
 from services.inventory.decisions import attach_decisions, unknown as unknown_inventory_decision
 from services.business_reports.sku_sales import generate_sku_sales
-from services.business_reports.filters import _parse_pagination, _get_shop_id_optional, _marketplace_currency
+from services.business_reports.filters import _parse_pagination, _to_json_serializable
 
 
 def list_sku_sales(query_args):
@@ -16,19 +17,21 @@ def list_sku_sales(query_args):
     查询参数:
         keyword     (可选) 模糊搜索 ASIN/SKU/品名
         sku         (可选) 精确 SKU
-        shop_id     (可选) 店铺ID
+        shop_id     (可选) 逗号分隔的店铺ID
         sort_by     (可选) 排序字段，默认 sales_30d
         sort_dir    (可选) asc/desc，默认 desc
         page        (可选) 页码，默认 1
         page_size   (可选) 每页条数，默认 20，最大 100
     """
+    selected = periods.shop_ids(query_args)
     try:
         keyword = query_args.get('keyword', '').strip() or None
         sku = query_args.get('sku', '').strip() or None
-        shop_id = _get_shop_id_optional(query_args)
         sort_by = query_args.get('sort_by', 'sales_30d').strip()
         sort_dir = query_args.get('sort_dir', 'desc').strip().lower()
         page, page_size = _parse_pagination(query_args)
+        page_size = min(100, page_size)
+        decision_error = None
 
         allowed_sorts = {
             'stock',
@@ -53,13 +56,12 @@ def list_sku_sales(query_args):
 
         conn = get_db_connection()
         try:
-            where_clauses = ["report_date = (SELECT MAX(report_date) FROM report_sku_sales AS sub WHERE sub.shop_id = report_sku_sales.shop_id AND sub.sku = report_sku_sales.sku)"]
-            params = []
-
-            where_clauses.append(shop_scope().condition('shop_id'))
-            if shop_id is not None:
-                where_clauses.append("shop_id = %s")
-                params.append(shop_id)
+            with conn.cursor() as cursor:
+                stores, meta = periods.scope(cursor, {})
+            shops = [dict(id=a.id, shop_name=a.name, marketplace_id=a.market) for a in stores.values()]
+            ids = tuple(sid for sid in stores if not selected or sid in selected)
+            params = [ids or (None,)]
+            where_clauses = ['1=1']
             if keyword:
                 where_clauses.append("(asin LIKE %s OR sku LIKE %s OR product_name LIKE %s)")
                 params.extend([f"%{keyword}%", f"%{keyword}%", f"%{keyword}%"])
@@ -69,26 +71,38 @@ def list_sku_sales(query_args):
 
             where_sql = "WHERE " + " AND ".join(where_clauses)
 
+            # 最新快照先按授权店铺取，每店每 SKU 一行，卡片和列表共享同一筛选。
+            source = f'''FROM report_sku_sales r JOIN (
+                SELECT shop_id,sku,MAX(report_date) report_date FROM report_sku_sales
+                WHERE shop_id IN %s GROUP BY shop_id,sku
+            ) latest USING(shop_id,sku,report_date) {where_sql}'''
+            fields = ('stock','sales_30d','sales_ad_30d','sales_natural_30d','ad_revenue_30d',
+                      'natural_revenue_30d','ad_cost_30d','profit_30d')
+            sums = ','.join(f'COALESCE(SUM({k}),0) total_{k}' for k in fields)
             with conn.cursor() as cursor:
-                cursor.execute(f"SELECT COUNT(*) AS total FROM report_sku_sales {where_sql}", params)
-                total = cursor.fetchone()['total']
-
-            offset = (page - 1) * page_size
-            with conn.cursor() as cursor:
-                sql = f"""
-                    SELECT * FROM report_sku_sales
-                    {where_sql}
-                    ORDER BY {sort_by} {sort_dir}
-                    LIMIT %s OFFSET %s
-                """
-                cursor.execute(sql, params + [page_size, offset])
+                cursor.execute(f'SELECT COUNT(*) AS total,MIN(r.report_date) first_day,MAX(r.report_date) last_day,SUM(total_revenue_30d) revenue,{sums} {source}',params)
+                summary = cursor.fetchone()
+                total = summary.pop('total')
+                revenue = summary.pop('revenue') or 0
+                for field in ('first_day', 'last_day'):
+                    if summary[field]:
+                        summary[field] = summary[field].isoformat()
+                summary.update(total_revenue_30d=revenue,
+                    avg_profit_rate_30d=periods.ratio(summary['total_profit_30d'],revenue),
+                    avg_tacos=periods.ratio(summary['total_ad_cost_30d'],revenue),
+                    avg_acos=periods.ratio(summary['total_ad_cost_30d'],summary['total_ad_revenue_30d']))
+                cursor.execute(f'''SELECT r.* {source} ORDER BY r.{sort_by} {sort_dir},r.id
+                    LIMIT %s OFFSET %s''',params+[page_size,(page-1)*page_size])
                 rows = cursor.fetchall()
+                for row in rows:
+                    row.update(periods.store(stores[row['shop_id']]))
 
             # 当前页附加只读经营判断；失败不影响原报表金额/分页，不触发任何生成。
             try:
                 with conn.cursor() as cursor:
                     attach_decisions(cursor, rows)
-            except Exception:
+            except Exception as exc:
+                decision_error = exc
                 for row in rows:
                     row['inventory_decision'] = unknown_inventory_decision('经营判断暂不可用，请稍后重新查询')
 
@@ -114,7 +128,8 @@ def list_sku_sales(query_args):
             return ({
                 "status": "success",
                 "data": {
-                    "list": rows,
+                    "list": rows, "shops":shops, "skipped":meta["skipped"],
+                    "summary":_to_json_serializable(summary),
                     "total": total,
                     "page": page,
                     "page_size": page_size,
@@ -122,9 +137,14 @@ def list_sku_sales(query_args):
             })
         finally:
             conn.close()
-    except Exception as e:
-        print(f"[list_sku_sales] error: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+            if decision_error is not None:
+                for sid in {r['shop_id'] for r in rows}:
+                    account = stores[sid]
+                    incident_center.report('reports', 'sku_decision_unavailable', 'SKU 经营判断暂不可用',
+                                           shop_id=sid, market=account.market, scope=account.scope,
+                                           error=decision_error)
+    except Exception:
+        return {"status": "error", "message": "SKU 销售数据查询失败"}, 500
 
 
 def trigger_sku_sales(read_json):
@@ -212,6 +232,8 @@ def sku_sales_trend(query_args):
             except (TypeError, ValueError):
                 return ({"status": "error", "message": "shop_id 格式错误"}), 400
 
+        if shop_id is not None and not shop_scope().allows(shop_id):
+            return ({"status":"error","message":"没有该店铺的数据权限"}),403
         if end_at_latest and (shop_id is None or start_date or end_date):
             return ({"status": "error", "message": "按最新日报查询必须指定店铺，且不能同时指定起止日期"}), 400
 
@@ -243,21 +265,11 @@ def sku_sales_trend(query_args):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                if shop_id is not None:
-                    cursor.execute(
-                        "SELECT id, region, marketplace_id FROM amazon_shops WHERE id = %s AND status = 1",
-                        (shop_id,))
-                    shop = cursor.fetchone()
-                    if not shop:
-                        return ({"status": "error", "message": "店铺不存在或已停用"}), 400
-                    currency = _marketplace_currency(shop.get('marketplace_id') or shop.get('region'))
-                else:
-                    cursor.execute(
-                        "SELECT region, marketplace_id FROM amazon_shops WHERE status = 1 AND " + shop_scope().condition("id") + " ORDER BY is_default DESC LIMIT 1")
-                    default_shop = cursor.fetchone()
-                    currency = _marketplace_currency(
-                        (default_shop.get('marketplace_id') if default_shop else None) or
-                        (default_shop.get('region') if default_shop else None))
+                stores, meta = periods.scope(cursor, {})
+                if shop_id is not None and shop_id not in stores:
+                    return {"status":"error","message":"该店铺未启用或站点暂不支持经营日报"},400
+                currency = meta['currency']
+                ids = tuple(stores) or (None,)
 
                 if end_at_latest:
                     # 仅按当前店铺和SKU的源日报确定截至，不能使用其他SKU或汇总生成日期。
@@ -271,7 +283,7 @@ def sku_sales_trend(query_args):
                     start_d = end_d - timedelta(days=days - 1)
 
                 if shop_id is None:
-                    cursor.execute(f"""
+                    cursor.execute("""
                         SELECT report_date,
                                SUM(sales_qty) AS sales_qty,
                                SUM(sales_amount) AS sales_amount,
@@ -280,16 +292,16 @@ def sku_sales_trend(query_args):
                                SUM(ad_orders) AS ad_orders,
                                SUM(gross_profit) AS gross_profit
                         FROM sku_profit
-                        WHERE {shop_scope().condition('shop_id')} AND sku = %s
+                        WHERE shop_id IN %s AND sku = %s
                           AND report_date BETWEEN %s AND %s
                         GROUP BY report_date
                         ORDER BY report_date ASC
-                    """, (sku, start_d, end_d))
+                    """, (ids, sku, start_d, end_d))
                     rows = cursor.fetchall()
                     stock = 0
                     cursor.execute(
-                        "SELECT SUM(fulfillable_quantity) AS total FROM v_inventory_current WHERE seller_sku = %s AND " + shop_scope().condition("shop_id"),
-                        (sku,))
+                        "SELECT SUM(fulfillable_quantity) AS total FROM v_inventory_current WHERE seller_sku = %s AND shop_id IN %s",
+                        (sku, ids))
                     inv = cursor.fetchone()
                     if inv and inv['total']:
                         stock = int(inv['total'] or 0)
@@ -297,7 +309,8 @@ def sku_sales_trend(query_args):
                     cursor.execute("""
                         SELECT report_date, sku, asin, product_name,
                                sales_qty, sales_amount, avg_selling_price,
-                               ad_cost, ad_sales, ad_orders, gross_profit
+                               ad_cost, ad_sales, ad_orders, gross_profit, product_cost, fba_fees,
+                               headway_cost, platform_fees, refund_amount, other_fees
                         FROM sku_profit
                         WHERE shop_id = %s AND sku = %s
                           AND report_date BETWEEN %s AND %s
@@ -312,6 +325,12 @@ def sku_sales_trend(query_args):
                     if inv:
                         stock = int(inv['fulfillable_quantity'] or 0)
 
+            totals = {}
+            if shop_id is not None:
+                for field in ('sales_amount','gross_profit','ad_cost','product_cost','headway_cost','fba_fees',
+                              'platform_fees','refund_amount','other_fees'):
+                    totals[field] = sum((Decimal(str(r[field])) for r in rows), Decimal(0)) if rows and all(
+                        r.get(field) is not None for r in rows) else None
             data_map = {str(r['report_date']): r for r in rows}
 
             list_data = []
@@ -342,6 +361,8 @@ def sku_sales_trend(query_args):
                         'tacos': round(float(tacos), 4),
                     }
                     if shop_id is not None:
+                        for field in ('product_cost','headway_cost','fba_fees','platform_fees','refund_amount','other_fees'):
+                            item[field] = float(r[field]) if r.get(field) is not None else None
                         item['sell_price'] = float(Decimal(str(r.get('avg_selling_price') or 0)))
                         item['stock'] = stock
                 else:
@@ -376,11 +397,10 @@ def sku_sales_trend(query_args):
                     "start_date": str(start_d),
                     "end_date": str(end_d),
                     "last_report_date": str(end_d) if end_at_latest else None,
-                    "list": list_data,
+                    "list": list_data, "totals":_to_json_serializable(totals),
                 }
             })
         finally:
             conn.close()
-    except Exception as e:
-        print(f"[sku_sales_trend] error: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+    except Exception:
+        return {"status": "error", "message": "SKU 趋势查询失败"}, 500

@@ -26,6 +26,8 @@ def private(response):
 @permission_required('amazon_orders:page')
 def amazon_orders(order_id=None):
     codes = get_user_permission_codes(request.current_user['id'])
+    if 'business_report' in request.args and 'reports:page' not in codes:
+        return jsonify(status='error',message='缺少经营报表查看权限'),403
     try:
         data = query.read(request.args,oid=order_id,finance='shop_finance:view' in codes,
                           can_sync='amazon_orders:sync' in codes)
