@@ -5,6 +5,7 @@ from functools import lru_cache
 from services.costing.profit import get_exchange_rate, get_unit_costs
 from services import selling_prices
 from services.business_reports import calendar, checks
+from services.amazon_finance.report_queue import still_pending
 from services.amazon_finance.orders.fees import fee_quote
 from services.business_reports.repository import _log_generation_start, _log_generation_end, _get_active_shops
 from services.business_reports.sku_profit import _write_sku_profit
@@ -109,6 +110,12 @@ def generate_business_daily(report_date, shop_id=None):
     return _generate_order_reports(report_date, shop_id, business=True)
 
 
+def generate_queued(row, *, published):
+    """逐店变更必须在日期锁内按领取时的身份、版本和日报状态复核。"""
+    return _generate_order_reports(str(row['report_date']), row['shop_id'], business=True,
+                                   queued=row, published=published)
+
+
 def generate_sku_profit(report_date, shop_id=None):
     """保留独立 SKU 重算入口，与经营日报使用相同写入逻辑。"""
     return _generate_order_reports(report_date, shop_id, business=False)
@@ -139,7 +146,7 @@ def write_order_day(conn, cursor, sid, report_date, *, observation=None):
     return counts, priced['pricing_warnings']
 
 
-def _generate_order_reports(report_date, shop_id, *, business):
+def _generate_order_reports(report_date, shop_id, *, business, queued=None, published=None):
     if calendar.as_day(report_date)>calendar.closed_day():
         raise ValueError('美国站该业务日尚未结束')
     conn = get_db_connection()
@@ -158,6 +165,11 @@ def _generate_order_reports(report_date, shop_id, *, business):
         for sid in shops:
             logs = {}
             try:
+                if queued is not None:
+                    with conn.cursor() as cursor:
+                        if not still_pending(cursor, queued, published=published):
+                            conn.rollback()
+                            return {'status': 'superseded', 'shops_processed': 0}
                 logs['business_daily'] = _log_generation_start('business_daily', report_date, sid)
                 logs['sku_profit'] = _log_generation_start('sku_profit', report_date, sid)
                 with conn.cursor() as cursor:

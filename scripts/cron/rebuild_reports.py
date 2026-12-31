@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-消化日报重建任务 (report_rebuild_tasks)
+重算已有经营日报及 SKU，处理广告日报重建。未生成的经营日期留给 reports。
 
 用法:
     python scripts/cron/rebuild_reports.py
 
-定时: 建议每小时执行
-      crontab: 30 * * * * cd /path && python scripts/cron/rebuild_reports.py >> log/rebuild_reports.log 2>&1
+定时: 每半小时通过 run_task.py --task rebuild_reports 执行。
 """
 import os, sys
 
