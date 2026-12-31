@@ -4,6 +4,7 @@ RBAC 权限服务模块
 """
 from core.database import get_db_connection
 from services.permissions.authority import effective
+from services.permissions.shop_scope import current, require_visible_role
 
 
 def get_user_permissions(user_id):
@@ -56,25 +57,10 @@ def get_role_permissions(role_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            require_visible_role(cursor, current(), role_id)
             cursor.execute("""
                 SELECT permission_id FROM role_permissions WHERE role_id = %s
             """, (role_id,))
-            return [row['permission_id'] for row in cursor.fetchall()]
-    finally:
-        conn.close()
-
-
-# ========== 用户直接权限 ==========
-
-def get_user_direct_permissions(user_id):
-    """获取用户直接授予的权限ID列表（不含角色继承）"""
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT permission_id FROM user_permissions
-                WHERE user_id = %s AND is_grant = 1
-            """, (user_id,))
             return [row['permission_id'] for row in cursor.fetchall()]
     finally:
         conn.close()

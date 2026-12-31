@@ -1,7 +1,7 @@
 """权限分配只改有差异的绑定。角色与个人例外在同一事务校验及保存。"""
 from contextlib import contextmanager
 
-from .shop_scope import check_delegate, resolve, directory, current as request_scope, pause_revoked, handovers
+from .shop_scope import member_condition, check_delegate, resolve, directory, current as request_scope, pause_revoked, handovers
 from .authority import Authority, effective
 from core.database import get_db_connection
 from core.validation import DomainError
@@ -32,17 +32,28 @@ def validate_ids(values):
 def roles():
     """角色成员数与授权批量读取，停用角色保留原有授权。"""
     with transaction() as cur:
-        return _visible_roles(cur,request_scope())
+        return _visible_roles(cur, request_scope())[0]
 
 
 def _visible_roles(cur, scope):
-    return [row for row in _list_roles(cur) if all(scope.allows(i) for i in row['shop_ids'])]
+    rows = [row for row in _list_roles(cur) if all(scope.allows(i) for i in row['shop_ids'])]
+    # 按实际人员去重，不把历史残留的无账号绑定算作成员。提交时的角色快照无需查询人数。
+    cur.execute(f"""SELECT m.role_id, COUNT(DISTINCT u.id) AS total,
+            COUNT(DISTINCT CASE WHEN {member_condition(scope)} THEN u.id END) AS visible
+        FROM user_roles m JOIN users u ON u.id=m.user_id GROUP BY m.role_id""")
+    counts = {item['role_id']: item for item in cur.fetchall()}
+    restricted = set()
+    for row in rows:
+        count = counts.get(row['id'])
+        row['member_count'] = count['visible'] if count else 0
+        if count and count['visible'] != count['total']:
+            restricted.add(row['id'])
+    return rows, restricted
 
 
 def _list_roles(cur):
-    cur.execute("""SELECT r.id,r.name,r.code,r.description,r.status,r.purpose,r.authority_level,r.created_at,
-                 (SELECT COUNT(*) FROM user_roles u WHERE u.role_id=r.id) member_count
-                 FROM roles r ORDER BY r.authority_level,r.id""")
+    cur.execute("""SELECT id,name,code,description,status,purpose,authority_level,created_at
+                 FROM roles ORDER BY authority_level,id""")
     rows = {r['id']: dict(r, permission_ids=[], shop_ids=[]) for r in cur.fetchall()}
     cur.execute('SELECT role_id,permission_id FROM role_permissions ORDER BY role_id,permission_id')
     for item in cur.fetchall():
@@ -75,17 +86,28 @@ def _snapshot(cur, user_id, lock=False):
             'deny_ids': [r['permission_id'] for r in personal if not r['is_grant']]}
 
 
+def _require_visible_user(cur, user_id):
+    scope = request_scope()
+    if not scope.admin:
+        cur.execute(f"SELECT u.id FROM users u WHERE u.id=%s AND {member_condition(scope)}", (user_id,))
+        if not cur.fetchone():
+            raise DomainError('人员不在可管理范围内', 403)
+
+
 def user_access(user_id):
     with transaction() as cur:
-        state = _snapshot(cur, user_id)
-        scope = request_scope()
-        if not scope.admin and state['role_ids']:
-            cur.execute('SELECT shop_id FROM role_shops WHERE role_id IN %s',(tuple(state['role_ids']),))
-            for row in cur.fetchall():
-                scope.require(row['shop_id'])
-        for sid in state['shop_ids'] + state['deny_shop_ids']:
-            scope.require(sid)
-        return state
+        _require_visible_user(cur, user_id)
+        return _snapshot(cur, user_id)
+
+
+def user_permissions(user_id, *, direct=False):
+    # 旧版查询也应使用和人员详情相同的可见范围。
+    with transaction() as cur:
+        _require_visible_user(cur, user_id)
+        if direct:
+            cur.execute('SELECT permission_id FROM user_permissions WHERE user_id=%s AND is_grant=1', (user_id,))
+            return [r['permission_id'] for r in cur.fetchall()]
+        return effective(cur, user_id)
 
 
 def _check_targets(cur, table, ids):
@@ -143,15 +165,29 @@ def workspace(actor):
         if not sections:
             raise DomainError('没有权限管理权限', 403)
         info = dict(sections=sections, actor_id=actor, admin=scope.admin, level=scope.level,
-                    assignable_roles=sorted(scope.assignable_roles(cur)),
-                    allowed=sorted(scope.allowed), protected_roles=sorted(scope.protected_roles(cur)))
+                    assignable_roles=[], allowed=sorted(scope.allowed), protected_roles=[])
         # 分配所需的只读目录与授权范围来自同一快照，无需开放全局定义编辑权。
         if 'users' in sections or 'roles' in sections:
             cur.execute('SELECT id,code,name,module,type,description FROM permissions ORDER BY module,type,id')
             catalog = cur.fetchall()
             allowed = resolve(cur,actor)
-            info.update(catalog=catalog, roles=_visible_roles(cur,allowed), shops=directory(cur,allowed),
+            rows, restricted = _visible_roles(cur, allowed)
+            info.update(catalog=catalog, roles=rows, shops=directory(cur,allowed),
                         handovers=handovers(cur,allowed))
+            visible = {r['id'] for r in info['roles']}
+            info['assignable_roles'] = sorted(scope.assignable_roles(cur) & visible)
+            info['protected_roles'] = sorted((scope.protected_roles(cur) & visible) | restricted)
+            # 只有角色管理权时保留组的交接总数，不透出具体人员归属。
+            if 'users' not in sections:
+                totals = {}
+                for row in info['handovers']:
+                    if not row['sole_role'] or row['sole_role'] not in visible:
+                        continue
+                    key = (row['sole_role'], row['shop_id'])
+                    item = totals.setdefault(key, dict(sole_role=key[0], shop_id=key[1], skus=0, managed=0))
+                    for field in ('skus', 'managed'):
+                        item[field] += row[field]
+                info['handovers'] = list(totals.values())
         return info
 
 

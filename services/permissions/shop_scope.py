@@ -56,6 +56,27 @@ def directory(cur, scope):
     return list(cur.fetchall())
 
 
+def member_condition(scope):
+    """权限管理的人员查询统一使用 users u。跨范围人员的完整绑定不能对局部管理员展开。"""
+    if scope.admin:
+        return '1=1'
+    return f"""NOT EXISTS (SELECT 1 FROM user_shops us WHERE us.user_id=u.id
+                    AND NOT ({scope.condition('us.shop_id')}))
+            AND NOT EXISTS (SELECT 1 FROM user_roles ur JOIN role_shops rs ON rs.role_id=ur.role_id
+                    WHERE ur.user_id=u.id AND NOT ({scope.condition('rs.shop_id')}))
+            AND NOT EXISTS (SELECT 1 FROM user_roles ur JOIN roles ar ON ar.id=ur.role_id
+                    WHERE ur.user_id=u.id AND ar.purpose='function' AND ar.code='admin')"""
+
+
+def require_visible_role(cur, scope, role_id):
+    # 校验角色本身的完整范围，不能通过共有成员查看未授权的店铺组。
+    cur.execute(f"""SELECT r.id FROM roles r WHERE r.id=%s AND NOT EXISTS
+        (SELECT 1 FROM role_shops rs WHERE rs.role_id=r.id AND NOT ({scope.condition('rs.shop_id')}))""",
+                (role_id,))
+    if not cur.fetchone():
+        raise DomainError('角色不存在或不在可见范围内', 404)
+
+
 def check_delegate(cur, scope, users=(), roles=()):
     """检查完整潜在范围，不能借停用、移除拒绝或编辑共享角色跨店委派。"""
     if scope.admin:
@@ -114,11 +135,13 @@ def handovers(cur, scope):
           JOIN listing_responsibility_scopes s ON s.id=h.scope_id
           JOIN users u ON u.id=h.owner_user_id AND u.account_type='human'
          WHERE h.voided_at IS NULL AND (h.effective_to_utc IS NULL OR h.effective_to_utc>UTC_TIMESTAMP(3))
-           AND {scope.condition('s.shop_id')}
+           AND {scope.condition('s.shop_id')} AND {member_condition(scope)}
          GROUP BY h.owner_user_id,s.shop_id
          UNION ALL
-        SELECT actor_id,shop_id,0,COUNT(*) FROM ai_operation_managed_asins
-         WHERE enabled=1 AND {scope.condition('shop_id')} GROUP BY actor_id,shop_id""")
+        SELECT a.actor_id,a.shop_id,0,COUNT(*) FROM ai_operation_managed_asins a
+          JOIN users u ON u.id=a.actor_id
+         WHERE a.enabled=1 AND {scope.condition('a.shop_id')} AND {member_condition(scope)}
+         GROUP BY a.actor_id,a.shop_id""")
     counts = list(cur.fetchall())
     cur.execute(f"""SELECT ur.user_id,rs.shop_id,ur.role_id FROM role_shops rs
           JOIN user_roles ur ON ur.role_id=rs.role_id JOIN roles r ON r.id=ur.role_id

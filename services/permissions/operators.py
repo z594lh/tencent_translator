@@ -8,7 +8,7 @@ import re
 import uuid
 import pymysql
 from services.permissions.authority import Authority
-from services.permissions.shop_scope import current as shop_scope
+from services.permissions.shop_scope import current as shop_scope, member_condition, require_visible_role
 from core.database import get_db_connection
 from core.validation import DomainError, positive_id
 
@@ -101,7 +101,7 @@ def create(body, created_by):
         conn.close()
 
 
-def listing(params):
+def listing(params, *, role_id=None):
     """按用户名/昵称分页读取人员及角色，保留AI类型，不返回密码或登录令牌。"""
     page=positive_id(params.get('page',1),'页码')
     size=positive_id(params.get('page_size',20),'每页数量')
@@ -111,18 +111,31 @@ def listing(params):
     conn=get_db_connection()
     try:
         with conn.cursor() as cur:
-            where=' WHERE username LIKE %s OR nickname LIKE %s' if keyword else ''
-            args=['%'+keyword+'%']*2 if keyword else []
-            cur.execute('SELECT COUNT(*) total FROM users'+where,args)
+            scope = shop_scope()
+            filters = [member_condition(scope)]
+            args = []
+            if role_id is not None:
+                require_visible_role(cur, scope, role_id)
+                filters.append('EXISTS (SELECT 1 FROM user_roles m WHERE m.user_id=u.id AND m.role_id=%s)')
+                args.append(role_id)
+            if keyword:
+                filters.append('(u.username LIKE %s OR u.nickname LIKE %s)')
+                args.extend(['%'+keyword+'%']*2)
+            source = ' FROM users u WHERE ' + ' AND '.join(filters)
+            cur.execute('SELECT COUNT(*) total'+source,args)
             total=cur.fetchone()['total']
-            cur.execute('''SELECT id,uuid,username,nickname,avatar,email,phone,status,account_type,last_login_at,created_at
-                FROM users'''+where+' ORDER BY id DESC LIMIT %s OFFSET %s',(*args,size,(page-1)*size))
+            fields = 'id,username,nickname,status,account_type'
+            if role_id is None:
+                fields += ',uuid,avatar,email,phone,last_login_at,created_at'
+            cur.execute('SELECT '+fields+source+' ORDER BY u.id DESC LIMIT %s OFFSET %s',(*args,size,(page-1)*size))
             rows=cur.fetchall()
+            if role_id is not None:
+                return {'list':rows,'total':total,'page':page,'page_size':size}
             grouped = {u['id']: [] for u in rows}
             if grouped:
-                cur.execute(f'''SELECT ur.user_id,r.id,r.name,r.code FROM roles r JOIN user_roles ur ON ur.role_id=r.id
+                cur.execute(f'''SELECT ur.user_id,r.id,r.name,r.code,r.purpose FROM roles r JOIN user_roles ur ON ur.role_id=r.id
                     WHERE ur.user_id IN %s AND r.status=1 AND NOT EXISTS
-                        (SELECT 1 FROM role_shops rs WHERE rs.role_id=r.id AND NOT ({shop_scope().condition('rs.shop_id')}))
+                        (SELECT 1 FROM role_shops rs WHERE rs.role_id=r.id AND NOT ({scope.condition('rs.shop_id')}))
                     ORDER BY r.id''', (tuple(grouped),))
                 for role in cur.fetchall():
                     grouped[role.pop('user_id')].append(role)

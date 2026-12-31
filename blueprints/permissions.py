@@ -7,9 +7,7 @@ from services.permissions.catalog import (
     get_all_permissions,
     check_admin_role, enabled_menus,
     get_role_permissions,
-    get_user_permissions,
     get_user_permission_codes,
-    get_user_direct_permissions,
     create_permission,
     update_permission,
     delete_permission,
@@ -221,9 +219,8 @@ def get_role_perm_list(role_id):
     try:
         ids = get_role_permissions(role_id)
         return jsonify({"status": "success", "data": ids})
-    except Exception as e:
-        print(f"[Permissions] 获取角色权限异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    except DomainError as exc:
+        return jsonify(status="error", message=str(exc)), exc.status
 
 
 @permissions_bp.route('/roles/<int:role_id>/permissions', methods=['PUT'])
@@ -252,6 +249,18 @@ def update_role_perm_list(role_id):
 
 
 # ========== 用户角色/权限管理 ==========
+
+@permissions_bp.get('/roles/<int:role_id>/members')
+@login_required
+@require_permission('system:role_manage')
+@require_permission('system:user_manage')
+def role_members(role_id):
+    """关联成员只读。仅返回当前管理范围内的基本身份。"""
+    try:
+        return jsonify(status='success', data=operator_accounts.listing(request.args, role_id=role_id))
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
+
 
 @permissions_bp.route('/users', methods=['GET'])
 @login_required
@@ -308,7 +317,7 @@ def update_user_roles(user_id):
 def get_user_perm_detail(user_id):
     """获取用户最终权限详情"""
     try:
-        perms = get_user_permissions(user_id)
+        perms = assignments.user_permissions(user_id)
         return jsonify({
             "status": "success",
             "data": {
@@ -316,9 +325,8 @@ def get_user_perm_detail(user_id):
                 "detail": perms
             }
         })
-    except Exception as e:
-        print(f"[Permissions] 获取用户权限异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
 
 
 @permissions_bp.route('/users/<int:user_id>/permissions/direct', methods=['GET'])
@@ -327,11 +335,10 @@ def get_user_perm_detail(user_id):
 def get_user_direct_perm_list(user_id):
     """获取用户直接授予的权限ID列表（不含角色继承）"""
     try:
-        ids = get_user_direct_permissions(user_id)
+        ids = assignments.user_permissions(user_id, direct=True)
         return jsonify({"status": "success", "data": ids})
-    except Exception as e:
-        print(f"[Permissions] 获取用户直接权限异常: {e}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+    except DomainError as exc:
+        return jsonify(status='error', message=str(exc)), exc.status
 
 
 @permissions_bp.route('/users/<int:user_id>/permissions', methods=['PUT'])
