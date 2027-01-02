@@ -23,6 +23,6 @@ def read(shop_id, start, end):
                 raise
         for row in sources:
             row['payload'] = json.loads(row['payload']) if isinstance(row['payload'], str) else row['payload']
-        cur.execute('SELECT seller_sku,MAX(COALESCE(NULLIF(declare_name_cn,\'\'),product_name)) product_name FROM products GROUP BY seller_sku')
+        cur.execute('SELECT seller_sku,MAX(COALESCE(NULLIF(declare_name_cn,\'\'),product_name)) product_name FROM product_sales WHERE shop_id=%s GROUP BY BINARY seller_sku,seller_sku',(shop_id,))
         names = {r['seller_sku']: r['product_name'] for r in cur.fetchall()}
     return original, sources, names

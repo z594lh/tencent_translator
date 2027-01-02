@@ -12,7 +12,7 @@ VALID="l.is_deleted=0 AND COALESCE(LOWER(l.parentage_level),'')<>'parent'"
 SELECT='''SELECT l.id product_id,l.shop_id,l.marketplace_id,l.asin,l.sku,l.item_name,
     l.main_image_url,s.shop_name,s.status shop_status,s.credential_group_id,s.region,s.ads_profile_id,
     m.id,m.executor_user_id,m.enabled,m.actor_id,
-    (SELECT MIN(p.product_name) FROM products p WHERE BINARY p.seller_sku=BINARY l.sku) product_name
+    (SELECT MIN(p.product_name) FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin) product_name
     '''+FROM+' WHERE '+VALID+' '
 
 

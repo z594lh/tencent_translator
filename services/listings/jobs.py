@@ -85,7 +85,7 @@ def execute(run_id):
         authorize()
         update(dict(page=number, total_fetched=fetched, expected=expected))
 
-    result = _sync_listings(scope['shop_id'], sync_products_async=False, progress=page, expected_scope=scope)
+    result = _sync_listings(scope['shop_id'], sync_products_async=False, progress=page, expected_scope=scope, actor_id=row['actor_id'])
     update(_totals(result))
     if result.get('error'):
         raise RuntimeError(result['error'])

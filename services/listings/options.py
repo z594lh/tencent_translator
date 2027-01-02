@@ -40,7 +40,7 @@ def option_amazon_listing_variants(query_args, sku):
                     SELECT l.main_image_url,l.sku, l.item_name, l.asin, l.parent_sku, l.marketplace_id, l.status, l.parentage_level,
                            COALESCE(p.product_name, '') AS product_name
                     FROM amazon_listings l
-                    LEFT JOIN products p ON p.seller_sku COLLATE utf8mb4_unicode_ci = l.sku AND p.status = 1 AND BINARY p.seller_sku=BINARY l.sku AND (NULLIF(p.asin,'') IS NULL OR BINARY p.asin=BINARY l.asin)
+                    LEFT JOIN product_sales p ON p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin AND p.status = 1 AND (NULLIF(p.asin,'') IS NULL OR BINARY p.asin=BINARY l.asin)
                     WHERE l.shop_id = %s AND l.marketplace_id=%s AND BINARY l.seller_id=BINARY %s AND BINARY l.parent_sku = BINARY %s AND l.sku != %s AND l.is_deleted = 0
                     ORDER BY l.sku ASC
                 """, (shop_id, row["marketplace_id"], row["seller_id"], parent_sku, sku))

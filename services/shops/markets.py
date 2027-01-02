@@ -34,6 +34,11 @@ MARKETS = {
 }
 
 
+def sales_url(marketplace_id, asin):
+    domain = MARKETPLACE_DOMAINS.get(marketplace_id)
+    return f"https://{domain}/dp/{asin}" if domain and asin else None
+
+
 def overrides():
     return json.loads(os.getenv('SHOP_FINANCE_MARKETS') or '{}')
 

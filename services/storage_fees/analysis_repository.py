@@ -252,7 +252,7 @@ def monthly_rows(shop_id, month, prior):
             WHERE shop_id=%s AND month_of_charge IN (%s,%s)''', (shop_id, month, prior))
         rows = cursor.fetchall()
         cursor.execute('''SELECT seller_sku,MAX(product_name) AS product_name,MAX(declare_name_cn) AS declare_name_cn
-            FROM products WHERE status=1 GROUP BY seller_sku''')
+            FROM product_sales WHERE shop_id=%s AND status=1 GROUP BY BINARY seller_sku,seller_sku''',(shop_id,))
         products = {row['seller_sku']: row for row in cursor.fetchall()}
     return rows, products
 

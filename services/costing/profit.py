@@ -238,7 +238,7 @@ def get_fees_from_api(seller_sku: str, shop_id: int) -> dict:
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("SELECT asin FROM products WHERE seller_sku = %s LIMIT 1", (seller_sku,))
+                cursor.execute("SELECT asin FROM product_sales WHERE shop_id=%s AND seller_sku=%s", (shop_id,seller_sku))
                 prod = cursor.fetchone()
         finally:
             conn.close()
@@ -360,7 +360,7 @@ def allocate_headway(cursor, waybill, seller_sku, product=None):
 
     prod = product
     if prod is None:
-        cursor.execute("SELECT weight_kg FROM products WHERE seller_sku = %s LIMIT 1", (seller_sku,))
+        cursor.execute("SELECT weight_kg FROM product_sales WHERE shop_id=%s AND seller_sku=%s", (waybill["shop_id"],seller_sku))
         prod = cursor.fetchone()
     if not prod or prod.get("weight_kg") is None:
         return (
@@ -401,20 +401,10 @@ def get_unit_headway_cost(cursor, seller_sku: str, exchange_rate: Decimal, shop_
     return headway_usd, detail
 
 
-def get_purchase_cost(cursor, seller_sku: str, exchange_rate: Decimal) -> Tuple[Decimal, Decimal, str]:
-    """
-    读取采购成本。
-    返回 (cost_cny, cost_usd, source)
-    默认按 CNY 处理，如果未来支持多币种可扩展。
-    """
-    cursor.execute(
-        "SELECT purchase_cost FROM products WHERE seller_sku = %s LIMIT 1",
-        (seller_sku,),
-    )
-    row = cursor.fetchone()
+def _purchase_cost(row, exchange_rate):
     if row and row.get("purchase_cost") is not None:
         cny = Decimal(str(row["purchase_cost"]))
-        return cny, cny * exchange_rate, "products.purchase_cost"
+        return cny, cny * exchange_rate, "product_listing_bindings.purchase_cost"
     return Decimal("0"), Decimal("0"), "not_found"
 
 
@@ -445,10 +435,10 @@ def get_unit_costs(cursor, seller_sku: str, exchange_rate: Optional[Decimal] = N
     # 产品基本信息
     cursor.execute(
         """
-        SELECT product_name, weight_kg, dimensions_cm, asin, category_id
-        FROM products WHERE seller_sku = %s LIMIT 1
+        SELECT product_name, weight_kg, dimensions_cm, asin, purchase_cost
+        FROM product_sales WHERE shop_id=%s AND seller_sku=%s
         """,
-        (seller_sku,),
+        (shop_id,seller_sku),
     )
     prod = cursor.fetchone()
     if prod:
@@ -458,7 +448,7 @@ def get_unit_costs(cursor, seller_sku: str, exchange_rate: Optional[Decimal] = N
             result.weight_kg = Decimal(str(prod["weight_kg"]))
 
     # 采购成本
-    purchase_cny, purchase_usd, purchase_src = get_purchase_cost(cursor, seller_sku, exchange_rate)
+    purchase_cny, purchase_usd, purchase_src = _purchase_cost(prod, exchange_rate)
     result.purchase_cost_cny = purchase_cny
     result.purchase_cost_usd = purchase_usd
     result.sources["purchase_cost"] = purchase_src

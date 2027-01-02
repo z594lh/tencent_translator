@@ -174,7 +174,7 @@ def assignment_list(cursor, shop_id, sku, keyword, owner_user_id, unassigned, pa
         params.append(sku)
     if keyword:
         conditions.append('''(l.item_name LIKE %s OR l.sku LIKE %s OR EXISTS
-            (SELECT 1 FROM products p WHERE BINARY p.seller_sku=BINARY l.sku AND p.product_name LIKE %s))''')
+            (SELECT 1 FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin AND p.product_name LIKE %s))''')
         params.extend(['%' + keyword + '%'] * 3)
     condition, owner_params = owner_condition(owner_user_id, unassigned, now, assigned=assigned)
     if condition:
@@ -188,12 +188,11 @@ def assignment_list(cursor, shop_id, sku, keyword, owner_user_id, unassigned, pa
         ' ORDER BY l.id DESC LIMIT %s OFFSET %s', tuple(params + [page_size,(page-1)*page_size]))
     rows = cursor.fetchall()
     if rows:
-        skus = sorted({row['sku'] for row in rows})
-        cursor.execute('SELECT seller_sku,product_name FROM products WHERE seller_sku IN ('+
-                       ','.join(['%s']*len(skus))+')',tuple(skus))
-        names = {row['seller_sku']:row['product_name'] for row in cursor.fetchall()}
+        cursor.execute('SELECT listing_id,product_name FROM product_sales WHERE listing_id IN %s',
+                       (tuple(row['id'] for row in rows),))
+        names = {r['listing_id']:r['product_name'] for r in cursor.fetchall()}
         for row in rows:
-            row['product_name'] = names.get(row['sku'])
+            row['product_name'] = names.get(row['id'])
     attach(cursor,rows,now)
     return {'list':rows,'total':total,'page':page,'page_size':page_size}
 

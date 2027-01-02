@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 import fitz
 from services.inbound.shipping import shipments_for_plan as _get_shipments_by_plan_id, label_boxes as _get_box_ids_by_shipment_id
 from core.database import get_db_connection
+from services.permissions.shop_scope import current
 from services.labels.repository import FBA_LABEL_TASK_DIR, _update_task, _get_task
 
 
@@ -45,7 +46,7 @@ def _extract_fba_info_from_text(text):
     return fba_id, sku
 
 
-def _get_product_names_by_skus(skus):
+def _get_product_names_by_skus(skus, shop_id=None):
     """根据 SKU 列表批量查询中文名"""
     if not skus:
         return {}
@@ -53,15 +54,24 @@ def _get_product_names_by_skus(skus):
     try:
         with conn.cursor() as cursor:
             placeholders = ','.join(['%s'] * len(skus))
+            scope = current()
+            if shop_id is not None:
+                scope.require(shop_id)
             sql = f"""
                 SELECT seller_sku,
                        COALESCE(NULLIF(product_name, ''), declare_name_cn) AS name
-                FROM products
-                WHERE seller_sku IN ({placeholders})
+                FROM product_sales
+                WHERE {scope.condition('shop_id')} AND (%s IS NULL OR shop_id=%s)
+                  AND BINARY seller_sku IN ({placeholders})
             """
-            cursor.execute(sql, tuple(skus))
+            cursor.execute(sql, (shop_id,shop_id,*skus))
             rows = cursor.fetchall()
-            return {row['seller_sku']: row['name'] for row in rows}
+            # 无店铺的 PDF 遇到同名 SKU 不猜测归属。
+            names = {}
+            for row in rows:
+                sku = row['seller_sku']
+                names[sku] = row['name'] if sku not in names else None
+            return {k:v for k,v in names.items() if v}
     finally:
         conn.close()
 
@@ -146,7 +156,7 @@ def _execute_task(task_id, shop_id, inbound_plan_id, crop_config, logistics_prov
                 def _build_filename(fba_id, sku, page_num=0):
                     name = ''
                     if sku:
-                        name_map = _get_product_names_by_skus([sku])
+                        name_map = _get_product_names_by_skus([sku], shop_id)
                         name = name_map.get(sku) or ''
                     safe_name = re.sub(r'[\\/:*?"<>|]', '', name)
                     safe_sku = re.sub(r'[\\/:*?"<>|]', '', sku or '')
@@ -173,7 +183,7 @@ def _execute_task(task_id, shop_id, inbound_plan_id, crop_config, logistics_prov
                         if sku:
                             skus.add(sku)
 
-                    name_map = _get_product_names_by_skus(list(skus)) if skus else {}
+                    name_map = _get_product_names_by_skus(list(skus), shop_id) if skus else {}
 
                     for page_num, fba_id, sku in page_infos:
                         name = name_map.get(sku) or ''

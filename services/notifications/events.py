@@ -25,6 +25,8 @@ def fire(event, *, shop_id, market, scope, **data):
         reason, title = 'handler_missing', '企业微信通知缺少处理器'
     else:
         try:
+            if event in ('order_new', 'inventory_stock_changed'):
+                data['shop_id'] = shop_id
             if handler(**data) is True:
                 return
             reason, title = 'delivery_unconfirmed', '企业微信通知发送未确认'

@@ -22,13 +22,11 @@ def _shops(value):
 def authorize(user):
     if getattr(getattr(g,'shop_scope',None),'actor',None) == user['id']:
         return
-    if request.endpoint in ('fba_tools.split_pdf_route','fba_tools.edit_pdf'):
-        # 本地 PDF 处理只涉及上传内容，沿用工具权限。
-        return
     with transaction() as cur:
         scope = resolve(cur,user['id'])
     g.shop_scope = scope
-    if scope.admin:
+    # 本地 PDF 不解析上传表单；补充产品名称仍需当前用户的授权范围。
+    if scope.admin or request.endpoint in ('fba_tools.split_pdf_route','fba_tools.edit_pdf'):
         return
     sources = [request.view_args,request.args.to_dict(flat=False),request.form.to_dict(flat=False)]
     if request.is_json:

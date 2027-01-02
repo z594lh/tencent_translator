@@ -256,8 +256,8 @@ _OFFER = """CASE WHEN JSON_VALID(l.attributes_json)
             THEN JSON_EXTRACT(l.attributes_json,'$.purchasable_offer') END AS offer_json"""
 _BASE = """ FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id
             AND BINARY s.marketplace_id=BINARY l.marketplace_id AND BINARY s.seller_id=BINARY l.seller_id """
-_PRODUCT_JOIN = """ LEFT JOIN products p ON p.seller_sku=l.sku COLLATE utf8mb4_general_ci
-                         AND p.status=1 AND BINARY p.seller_sku=BINARY l.sku AND (NULLIF(p.asin,'') IS NULL OR BINARY p.asin=BINARY l.asin) """
+_PRODUCT_JOIN = """ LEFT JOIN product_sales p ON p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin
+                         AND p.status=1 AND (NULLIF(p.asin,'') IS NULL OR BINARY p.asin=BINARY l.asin) """
 _JOIN = _BASE + """ LEFT JOIN amazon_listing_offers o ON o.shop_id=l.shop_id AND o.sku=l.sku
             AND o.marketplace_id=l.marketplace_id AND o.audience='ALL' AND BINARY o.sku=BINARY l.sku """
 

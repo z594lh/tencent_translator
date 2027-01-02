@@ -126,7 +126,7 @@ def current_skus(cursor, shop, market, owner):
          AND (x.effective_to_utc IS NULL OR x.effective_to_utc>%s)) AS active_count
         FROM listing_responsibility_scopes s
         JOIN listing_responsibility_history h ON h.scope_id=s.id
-        LEFT JOIN products p ON BINARY p.seller_sku=BINARY s.seller_sku
+        LEFT JOIN product_sales p ON p.shop_id=s.shop_id AND p.seller_sku=s.seller_sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY s.seller_sku
         WHERE s.shop_id=%s AND BINARY s.marketplace_id=BINARY %s
         AND h.owner_user_id=%s AND h.voided_at IS NULL AND h.effective_from_utc<=%s
         AND (h.effective_to_utc IS NULL OR h.effective_to_utc>%s)

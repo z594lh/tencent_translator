@@ -45,7 +45,7 @@ def options(shop=None):
         if shop not in {s['id'] for s in shops}:
             raise DomainError('店铺不属于当前支持的美国站范围', 422)
         products = rows(cur, '''SELECT l.asin,l.sku,l.main_image_url,l.item_name,
-            (SELECT MIN(p.product_name) FROM products p WHERE BINARY p.seller_sku=BINARY l.sku) product_name
+            (SELECT MIN(p.product_name) FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin) product_name
             FROM amazon_listings l WHERE l.shop_id=%s AND l.marketplace_id=%s AND l.is_deleted=0
             AND COALESCE(LOWER(l.parentage_level),'')<>'parent' ORDER BY l.asin,l.sku''', (shop, US), 3000)
         cur.execute('SELECT MAX(report_date) AS latest FROM sku_profit WHERE shop_id=%s', (shop,))
@@ -65,7 +65,7 @@ def read(cur, shop_id, asin, start, end, *, sections=SECTIONS):
         raise DomainError('首期仅支持已配置Ads账户的美国站店铺', 422)
     listing = rows(cur, '''SELECT id,sku,asin,item_name,brand,product_type,product_description,main_image_url,status,
         parent_sku,parentage_level,sync_time,attributes_json,
-        (SELECT MIN(p.product_name) FROM products p WHERE BINARY p.seller_sku=BINARY l.sku) product_name
+        (SELECT MIN(p.product_name) FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin) product_name
         FROM amazon_listings l WHERE shop_id=%s AND marketplace_id=%s AND BINARY asin=BINARY %s
         AND is_deleted=0 AND COALESCE(LOWER(parentage_level),'')<>'parent' ORDER BY sku''',
         (shop_id, US, asin), 50)
@@ -83,8 +83,8 @@ def read(cur, shop_id, asin, start, end, *, sections=SECTIONS):
             WHERE shop_id=%s AND {sku_sql} AND report_date BETWEEN %s AND %s ORDER BY report_date,id''',
             (shop_id, *skus, start, end), 4000)
         # 旧生成器遍历全局活跃products；本地利润唯一键是shop/ASIN/day，重复产品SKU会覆盖金额。
-        data['profit_product_skus'] = rows(cur, '''SELECT DISTINCT seller_sku FROM products
-            WHERE status=1 AND BINARY asin=BINARY %s''', (asin,), 100)
+        data['profit_product_skus'] = rows(cur, '''SELECT DISTINCT seller_sku FROM product_sales
+            WHERE shop_id=%s AND status=1 AND BINARY asin=BINARY %s''', (shop_id,asin), 100)
         data['generation'] = rows(cur, '''SELECT id,period,status,completed_at FROM report_generation_log
             WHERE shop_id=%s AND report_type='sku_profit' AND period BETWEEN %s AND %s ORDER BY id''',
             (shop_id, str(start), str(end)), 10000)

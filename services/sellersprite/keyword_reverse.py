@@ -114,7 +114,7 @@ def asin_options(params):
         where+=' AND l.shop_id=%s';args.append(shop)
     if search:
         where+=''' AND (l.asin LIKE %s OR l.sku LIKE %s OR l.item_name LIKE %s OR EXISTS
-            (SELECT 1 FROM products p WHERE BINARY p.seller_sku=BINARY l.sku AND p.product_name LIKE %s))'''
+            (SELECT 1 FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin AND p.product_name LIKE %s))'''
         args+=['%'+search+'%']*4
     with portal.session() as cur:
         cur.execute('SELECT id,shop_name FROM amazon_shops WHERE '+shop_scope().condition('id')+' AND status=1 AND marketplace_id=%s ORDER BY id',(portal.US,))

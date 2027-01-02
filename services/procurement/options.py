@@ -1,5 +1,6 @@
 """采购与商品下拉选项。"""
 from core.database import get_db_connection
+from services.permissions.shop_scope import current
 
 
 def option_suppliers():
@@ -20,24 +21,13 @@ def option_products():
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("""
-                    SELECT id, fnsku,declare_name_en,model,seller_sku, COALESCE(product_name, declare_name_cn, '') as product_name
-                    FROM products WHERE status = 1
-                    ORDER BY created_at desc
+                cursor.execute(f"""
+                    SELECT p.id,p.binding_id,p.shop_id,p.marketplace_id,s.shop_name,p.fnsku,
+                           p.declare_name_en,p.model,p.seller_sku,COALESCE(p.product_name,p.declare_name_cn,'') product_name
+                    FROM product_sales p JOIN amazon_shops s ON s.id=p.shop_id
+                    WHERE p.status=1 AND {current().condition('p.shop_id')}
+                    ORDER BY p.created_at DESC,p.binding_id DESC
                 """)
-                return ({"status": "success", "data": cursor.fetchall()})
-        finally:
-            conn.close()
-    except Exception as e:
-        return ({"status": "error", "message": str(e)}), 500
-
-
-def option_product_categories():
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT id, category_cn FROM category_commission_rates ORDER BY category_cn")
                 return ({"status": "success", "data": cursor.fetchall()})
         finally:
             conn.close()

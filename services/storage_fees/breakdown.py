@@ -37,10 +37,10 @@ def _storage_fee_where(shop_id, months=None, search=None, country_codes=None,
         like = f"%{search}%"
         where.append(
             "(asin LIKE %s OR fnsku LIKE %s OR seller_sku LIKE %s OR product_name LIKE %s "
-            "OR seller_sku IN (SELECT seller_sku FROM products "
-            "                  WHERE product_name LIKE %s OR declare_name_cn LIKE %s))"
+            "OR BINARY seller_sku IN (SELECT BINARY seller_sku FROM product_sales "
+            "                  WHERE shop_id=%s AND (product_name LIKE %s OR declare_name_cn LIKE %s)))"
         )
-        params.extend([like, like, like, like, like, like])
+        params.extend([like, like, like, like, shop_id, like, like])
 
     for field, vals in (("country_code", country_codes),
                         ("fulfillment_center", fulfillment_centers),
@@ -268,9 +268,9 @@ def _build_sku_pivot_data(conn, shop_id, months, search, country_codes,
             placeholders = ",".join(["%s"] * len(skus))
             c.execute(f"""
                 SELECT seller_sku, product_name, declare_name_cn
-                FROM products
-                WHERE seller_sku IN ({placeholders}) AND status = 1
-            """, skus)
+                FROM product_sales
+                WHERE shop_id=%s AND BINARY seller_sku IN ({placeholders}) AND status = 1
+            """, (shop_id,*skus))
             for pr in c.fetchall():
                 prod_map[pr['seller_sku']] = pr
 
@@ -418,8 +418,8 @@ def detail_fba_storage_fees_by_sku(query_args):
             # 商品名称 / 申报中文名 取自 products 表
             c.execute("""
                 SELECT product_name, declare_name_cn
-                FROM products WHERE seller_sku = %s AND status = 1 LIMIT 1
-            """, (seller_sku,))
+                FROM product_sales WHERE shop_id=%s AND seller_sku=%s AND status = 1 LIMIT 1
+            """, (shop_id,seller_sku))
             prod = c.fetchone()
 
         ts = float(s['ts'] or 0)

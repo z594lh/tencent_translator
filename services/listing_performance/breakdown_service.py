@@ -134,8 +134,8 @@ def query(params, owner=None, daily=False, show_costs=False):
             all_skus = {r['seller_sku'] for r in rows if r['seller_sku']} | {r['seller_sku'] for r in responsible}
             names = {}
             if all_skus:
-                cursor.execute('SELECT seller_sku,product_name FROM products WHERE seller_sku IN ('+
-                               ','.join(['%s']*len(all_skus))+')',tuple(sorted(all_skus)))
+                cursor.execute('SELECT seller_sku,product_name FROM product_sales WHERE shop_id=%s AND BINARY seller_sku IN ('+
+                               ','.join(['%s']*len(all_skus))+')',(shop,*sorted(all_skus)))
                 names = {r['seller_sku']:r['product_name'] for r in cursor.fetchall()}
             index = order_counts.read(cursor,shop,market,first,last,config,basis,
                                       allowed_days={r['business_date'] for r in rows},

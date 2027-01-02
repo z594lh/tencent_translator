@@ -82,7 +82,7 @@ def calculate(row,by_day,end,p):
 # 商品名、店铺和 SKU 匹配由工作台与历史商品目录共用。
 PRODUCT_NAME = "COALESCE(NULLIF(p.product_name,''),NULLIF(p.declare_name_cn,''),i.product_name,i.seller_sku)"
 CATALOG = """FROM v_inventory_classified i
-    LEFT JOIN products p ON p.seller_sku=BINARY i.seller_sku
+    LEFT JOIN product_sales p ON p.shop_id=i.shop_id AND p.seller_sku=i.seller_sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY i.seller_sku
       AND (COALESCE(p.asin,'')='' OR BINARY p.asin=i.asin)
       AND (p.status=1 OR i.catalog_state<>'active')"""
 

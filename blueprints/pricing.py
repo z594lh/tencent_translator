@@ -1,8 +1,6 @@
 """
 SKU 售价计算模块
 根据成本结构反推建议售价
-- 佣金比例按类目查表 (category_commission_rates)
-- FBA 配送费按重量+尺寸查表 (fba_tier_fees)
 - 汇率从 exchange_rates 表读取
 
 【重构说明】

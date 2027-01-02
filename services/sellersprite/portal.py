@@ -80,7 +80,7 @@ def config_identities(cur, rows):
     related = {asin: [] for asin in asins}
     cur.execute('''SELECT UPPER(TRIM(l.asin)) AS asin,l.shop_id,l.sku,l.item_name,
         l.main_image_url AS image_url,s.shop_name,s.status AS shop_enabled,
-        (SELECT p.product_name FROM products p WHERE BINARY p.seller_sku=BINARY l.sku ORDER BY p.id LIMIT 1) AS product_name
+        (SELECT p.product_name FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin ORDER BY p.id LIMIT 1) AS product_name
         FROM amazon_listings l JOIN amazon_shops s ON s.id=l.shop_id AND '''+shop_scope().condition('l.shop_id')+'''
         AND BINARY s.marketplace_id=BINARY l.marketplace_id
         WHERE l.is_deleted=0 AND l.marketplace_id=%s AND UPPER(TRIM(l.asin)) IN ('''+placeholders+''')
@@ -91,7 +91,7 @@ def config_identities(cur, rows):
             items.append(item)
     # 商品资料中的ASIN不等于已关联店铺，不擅自推定店铺归属。
     cur.execute('''SELECT UPPER(TRIM(asin)) AS asin,seller_sku AS sku,product_name,image_url
-        FROM products WHERE UPPER(TRIM(asin)) IN ('''+placeholders+') ORDER BY id', asins)
+        FROM product_sales WHERE '''+shop_scope().condition('shop_id')+''' AND marketplace_id='ATVPDKIKX0DER' AND UPPER(TRIM(asin)) IN ('''+placeholders+') ORDER BY id', asins)
     catalog = {asin: [] for asin in asins}
     for item in cur.fetchall():
         catalog[item.pop('asin')].append(item)
@@ -115,7 +115,7 @@ def config_list(params):
         AND BINARY s.marketplace_id=BINARY l.marketplace_id
         WHERE l.is_deleted=0 AND l.marketplace_id='ATVPDKIKX0DER'
         AND BINARY UPPER(TRIM(l.asin))=BINARY c.asin'''
-    catalog_match = 'FROM products p WHERE BINARY UPPER(TRIM(p.asin))=BINARY c.asin'
+    catalog_match = "FROM product_sales p WHERE "+shop_scope().condition('p.shop_id')+" AND p.marketplace_id='ATVPDKIKX0DER' AND BINARY UPPER(TRIM(p.asin))=BINARY c.asin"
     ownership = params.get('ownership') or ''
     if ownership not in ('', 'owned', 'catalog', 'external'):
         raise PortalError('商品归属无效')
@@ -127,7 +127,7 @@ def config_list(params):
     if search:
         where += ''' AND (CONVERT(c.asin USING utf8mb4) LIKE %s OR c.remark LIKE %s OR EXISTS (SELECT 1 '''+listing_match+'''
             AND (l.sku LIKE %s OR l.item_name LIKE %s OR s.shop_name LIKE %s OR EXISTS
-            (SELECT 1 FROM products p WHERE BINARY p.seller_sku=BINARY l.sku AND p.product_name LIKE %s)))
+            (SELECT 1 FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin AND p.product_name LIKE %s)))
             OR EXISTS (SELECT 1 '''+catalog_match+' AND (p.seller_sku LIKE %s OR p.product_name LIKE %s)))'
         args += ['%'+search+'%']*8
     enabled = params.get('enabled')

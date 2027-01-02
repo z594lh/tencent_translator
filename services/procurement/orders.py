@@ -4,6 +4,44 @@ from datetime import datetime
 from decimal import Decimal
 from core.database import get_db_connection
 from services.accounting.entries import sync_expense
+from core.validation import DomainError, positive_id
+from services.permissions.shop_scope import current
+from services.products.bindings import actor
+
+
+def _visible(scope):
+    if scope.admin:
+        return "1=1"
+    return f"""EXISTS (SELECT 1 FROM purchase_order_items i WHERE i.order_id=po.id)
+        AND NOT EXISTS (SELECT 1 FROM purchase_order_items i LEFT JOIN product_sales v
+        ON v.binding_id=i.binding_id AND BINARY v.seller_sku=BINARY i.seller_sku
+        WHERE i.order_id=po.id AND (v.id IS NULL OR NOT ({scope.condition('v.shop_id')})))"""
+
+
+def _lock_orders(cur, ids):
+    keys = tuple(set(positive_id(i,'采购单') for i in ids))
+    cur.execute("SELECT id FROM purchase_orders WHERE id IN %s ORDER BY id FOR UPDATE",(keys,))
+    if len(cur.fetchall()) != len(keys):
+        raise DomainError('采购单不存在',404)
+    cur.execute(f"SELECT po.id FROM purchase_orders po WHERE po.id IN %s AND {_visible(actor(cur))}",(keys,))
+    if len(cur.fetchall()) != len(keys):
+        raise DomainError('采购单不在可操作范围内',403)
+
+
+def _validate_items(cur, items, order_id=None):
+    scope = actor(cur)
+    ids = tuple(sorted({positive_id(i.get('binding_id'),'销售身份') for i in items}))
+    cur.execute(f"""SELECT binding_id,seller_sku FROM product_sales WHERE binding_id IN %s
+                  AND {scope.condition('shop_id')} AND (status=1 OR EXISTS (
+                    SELECT 1 FROM purchase_order_items old WHERE old.order_id=%s
+                    AND old.binding_id=product_sales.binding_id
+                  )) FOR UPDATE""",(ids,order_id))
+    skus = {r['binding_id']:r['seller_sku'] for r in cur.fetchall()}
+    for item in items:
+        key = int(item['binding_id'])
+        if skus.get(key) != item['seller_sku'].strip():
+            raise DomainError('请重新选择有权限的店铺及 SKU',403)
+
 
 
 # ============================================================
@@ -39,7 +77,7 @@ def list_purchase_orders(query_args):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                conditions = ["1=1"]
+                conditions = [_visible(current())]
                 params = []
 
                 if supplier_id:
@@ -82,16 +120,17 @@ def list_purchase_orders(query_args):
                     order_ids = [row['id'] for row in rows]
                     placeholders2 = ', '.join(['%s'] * len(order_ids))
                     cursor.execute(f"""
-                        SELECT poi.order_id, poi.seller_sku, poi.quantity,
+                        SELECT poi.order_id, poi.seller_sku, poi.quantity,s.shop_name,
                                COALESCE(p.product_name, p.declare_name_cn, '') as product_name
                         FROM purchase_order_items poi
-                        LEFT JOIN products p ON poi.seller_sku = p.seller_sku
+                        LEFT JOIN product_sales p ON p.binding_id=poi.binding_id
+                        LEFT JOIN amazon_shops s ON s.id=p.shop_id
                         WHERE poi.order_id IN ({placeholders2})
                     """, tuple(order_ids))
                     items_map = {}
                     for item in cursor.fetchall():
                         items_map.setdefault(item['order_id'], []).append({
-                            'seller_sku': item['seller_sku'],
+                            'seller_sku': item['seller_sku'], 'shop_name':item['shop_name'],
                             'product_name': item['product_name'],
                             'quantity': item['quantity'],
                         })
@@ -105,6 +144,8 @@ def list_purchase_orders(query_args):
         finally:
             conn.close()
 
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 查询异常: {e}")
         return ({"status": "error", "message": str(e)}), 500
@@ -116,13 +157,13 @@ def get_purchase_order(order_id):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
-                cursor.execute("""
+                cursor.execute(f"""
                     SELECT po.id, po.order_no, po.supplier_id, s.name as supplier_name,
                            po.product_amount, po.shipping_amount, po.misc_amount, po.total_amount,
                            po.status, po.remark, po.created_at, po.updated_at
                     FROM purchase_orders po
                     LEFT JOIN suppliers s ON po.supplier_id = s.id
-                    WHERE po.id = %s
+                    WHERE po.id = %s AND {_visible(current())}
                 """, (order_id,))
                 order = cursor.fetchone()
 
@@ -130,9 +171,12 @@ def get_purchase_order(order_id):
                     return ({"status": "error", "message": "进货单不存在"}), 404
 
                 cursor.execute("""
-                    SELECT id, seller_sku, quantity, unit_price, total_price, remark
-                    FROM purchase_order_items
-                    WHERE order_id = %s
+                    SELECT i.id,i.binding_id,i.seller_sku,i.quantity,i.unit_price,i.total_price,i.remark,
+                           s.shop_name,p.status AS product_status
+                    FROM purchase_order_items i
+                    LEFT JOIN product_sales p ON p.binding_id=i.binding_id
+                    LEFT JOIN amazon_shops s ON s.id=p.shop_id
+                    WHERE i.order_id = %s
                 """, (order_id,))
                 order['items'] = cursor.fetchall()
 
@@ -140,6 +184,8 @@ def get_purchase_order(order_id):
         finally:
             conn.close()
 
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 查询详情异常: {e}")
         return ({"status": "error", "message": str(e)}), 500
@@ -176,6 +222,7 @@ def create_purchase_order(read_json):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
+                _validate_items(cursor, items)
                 order_no = _generate_order_no()
                 cursor.execute("""
                     INSERT INTO purchase_orders (order_no, supplier_id, product_amount, shipping_amount, misc_amount, total_amount, status, remark)
@@ -194,10 +241,10 @@ def create_purchase_order(read_json):
 
                 for item in items:
                     cursor.execute("""
-                        INSERT INTO purchase_order_items (order_id, seller_sku, quantity, unit_price, total_price, remark)
-                        VALUES (%s, %s, %s, %s, %s, %s)
+                        INSERT INTO purchase_order_items (order_id, binding_id, seller_sku, quantity, unit_price, total_price, remark)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """, (
-                        order_id,
+                        order_id, item["binding_id"],
                         item.get('seller_sku', '').strip() or None,
                         item['quantity'],
                         item['unit_price'],
@@ -218,6 +265,8 @@ def create_purchase_order(read_json):
         finally:
             conn.close()
 
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 创建异常: {e}")
         return ({"status": "error", "message": str(e)}), 500
@@ -254,6 +303,8 @@ def update_purchase_order(read_json, order_id):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
+                _lock_orders(cursor,[order_id])
+                _validate_items(cursor, items, order_id)
                 cursor.execute("SELECT id, order_no, status FROM purchase_orders WHERE id = %s FOR UPDATE", (order_id,))
                 existing = cursor.fetchone()
                 if not existing:
@@ -279,10 +330,10 @@ def update_purchase_order(read_json, order_id):
 
                 for item in items:
                     cursor.execute("""
-                        INSERT INTO purchase_order_items (order_id, seller_sku, quantity, unit_price, total_price, remark)
-                        VALUES (%s, %s, %s, %s, %s, %s)
+                        INSERT INTO purchase_order_items (order_id, binding_id, seller_sku, quantity, unit_price, total_price, remark)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """, (
-                        order_id,
+                        order_id, item["binding_id"],
                         item.get('seller_sku', '').strip() or None,
                         item['quantity'],
                         item['unit_price'],
@@ -303,6 +354,8 @@ def update_purchase_order(read_json, order_id):
         finally:
             conn.close()
 
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 更新异常: {e}")
         return ({"status": "error", "message": str(e)}), 500
@@ -325,6 +378,7 @@ def batch_update_purchase_order_status(read_json):
             with conn.cursor() as cursor:
                 placeholders = ', '.join(['%s'] * len(ids))
                 int_ids = [int(i) for i in ids]
+                _lock_orders(cursor, int_ids)
                 new_status = int(status)
 
                 sql = f"UPDATE purchase_orders SET status = %s WHERE id IN ({placeholders})"
@@ -350,6 +404,8 @@ def batch_update_purchase_order_status(read_json):
             raise
         finally:
             conn.close()
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 批量更新状态异常: {e}")
         return ({"status": "error", "message": str(e)}), 500
@@ -361,6 +417,7 @@ def delete_purchase_order(order_id):
         conn = get_db_connection()
         try:
             with conn.cursor() as cursor:
+                _lock_orders(cursor,[order_id])
                 cursor.execute("DELETE FROM purchase_orders WHERE id = %s", (order_id,))
                 conn.commit()
 
@@ -371,6 +428,8 @@ def delete_purchase_order(order_id):
         finally:
             conn.close()
 
+    except DomainError:
+        raise
     except Exception as e:
         print(f"[PurchaseOrders] 删除异常: {e}")
         return ({"status": "error", "message": str(e)}), 500

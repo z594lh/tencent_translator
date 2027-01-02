@@ -1,398 +1,129 @@
-"""商品信息、查询和维护。"""
+"""产品维护，资料和审计同事务提交。销售身份及采购成本不能通过编辑档案改写。"""
 import json
-import threading
-from core.database import get_db_connection
-from services.products.media import _save_product_image, _delete_image_file
+import re
+from decimal import Decimal, InvalidOperation
+from core.database import transaction
+from core.validation import DomainError, positive_id
+from . import bindings
+from .media import _save_product_image
+
+TEXT = {'product_name':200,'declare_name_cn':200,'declare_name_en':200,'material_cn':200,
+        'material_en':200,'purpose':200,'brand':100,'model':100,'hs_code':20,
+        'remark':10000,'dimensions_cm':100,'currency':3}
 
 
-NEW_FIELDS = [
-    'material_cn', 'material_en',
-    'purpose', 'brand', 'model',
-    'declare_value', 'currency',
-    'hs_code', 'is_electric', 'is_magnetic',
-    'amazon_internal_id', 'asin', 'fnsku',
-    'vat_number', 'eori_number',
-    'sales_url', 'weight_kg', 'dimensions_cm',
-    'image_url', 'image_urls', 'category_id'
-]
-
-
-def _build_field_select(base_fields=None):
-    """构建查询字段列表"""
-    if base_fields is None:
-        base_fields = [
-            'id', 'seller_sku', 'product_name', 'declare_name_cn', 'declare_name_en',
-            'remark', 'status', 'created_at', 'updated_at'
-        ]
-    return ', '.join(base_fields + NEW_FIELDS)
-
-
-def _extract_product_data(data):
-    """从请求数据中提取新增字段值（兼容 dict / werkzeug MultiDict）"""
-    def _val(key, default=None, strip=False):
-        v = data.get(key, default)
-        if v is None:
-            return default
-        if strip and isinstance(v, str):
-            v = v.strip() or None
-        return v
-
-    return {
-        'material_cn': _val('material_cn', '', True),
-        'material_en': _val('material_en', '', True),
-        'purpose': _val('purpose', '', True),
-        'brand': _val('brand', '', True),
-        'model': _val('model', '', True),
-        'declare_value': _val('declare_value') or None,
-        'currency': _val('currency', 'USD', True),
-        'hs_code': _val('hs_code', '', True),
-        'is_electric': int(_val('is_electric', 0) or 0),
-        'is_magnetic': int(_val('is_magnetic', 0) or 0),
-        'amazon_internal_id': _val('amazon_internal_id', '', True),
-        'asin': _val('asin', '', True),
-        'fnsku': _val('fnsku', '', True),
-        'vat_number': _val('vat_number', '', True),
-        'eori_number': _val('eori_number', '', True),
-        'sales_url': _val('sales_url', '', True),
-        'weight_kg': _val('weight_kg') or None,
-        'dimensions_cm': _val('dimensions_cm', '', True),
-        'image_url': _val('image_url', '', True),
-        'image_urls': _val('image_urls', '', True),
-        'category_id': int(_val('category_id') or 0) or None,
-    }
-
-
-# ==================== CRUD 接口 ====================
-def list_products(query_args):
-    """查询产品列表（支持分页、关键字搜索）"""
-    try:
-        keyword = query_args.get('keyword', '').strip() or None
-        status = query_args.get('status', '').strip() or None
-        category_id = query_args.get('category_id', '').strip() or None
-        page = int(query_args.get('page', 1))
-        page_size = int(query_args.get('page_size', 20))
-
-        if page < 1:
-            page = 1
-        if page_size < 1 or page_size > 500:
-            page_size = 20
-
-        conn = get_db_connection()
+def _values(data):
+    result = {}
+    for field, limit in TEXT.items():
+        if field not in data:
+            continue
+        value = data[field] or ''
+        if not isinstance(value,str) or len(value.strip())>limit:
+            raise DomainError(f'请核对资料格式，单项不能超过 {limit} 个字符')
+        result[field] = value.strip() or None
+    for k in ('is_electric','is_magnetic'):
+        if k in data:
+            if str(data[k]) not in ('0','1'):
+                raise DomainError('请确认带电及带磁选项')
+            result[k] = int(data[k])
+    for k,scale,limit in (('weight_kg',3,100000),('declare_value',2,100000000)):
+        if k not in data:
+            continue
+        if data[k] in ('',None):
+            result[k] = None
+            continue
         try:
-            with conn.cursor() as cursor:
-                conditions = ["1=1"]
-                params = []
-
-                if keyword:
-                    conditions.append(
-                        "(seller_sku LIKE %s OR product_name LIKE %s OR declare_name_cn LIKE %s OR brand LIKE %s OR asin LIKE %s)"
-                    )
-                    like_val = f"%{keyword}%"
-                    params.extend([like_val, like_val, like_val, like_val, like_val])
-
-                if status is not None:
-                    conditions.append("status = %s")
-                    params.append(int(status))
-
-                if category_id is not None:
-                    conditions.append("category_id = %s")
-                    params.append(int(category_id))
-
-                where_clause = " AND ".join(conditions)
-
-                # 统计总数
-                cursor.execute(f"SELECT COUNT(*) as total FROM products WHERE {where_clause}", tuple(params))
-                total = cursor.fetchone()['total']
-
-                # 分页查询
-                offset = (page - 1) * page_size
-                sql = f"""
-                    SELECT {_build_field_select()}
-                    FROM products
-                    WHERE {where_clause}
-                    ORDER BY id DESC
-                    LIMIT %s OFFSET %s
-                """
-                cursor.execute(sql, tuple(params + [page_size, offset]))
-                rows = cursor.fetchall()
-
-                return ({
-                    "status": "success",
-                    "data": {
-                        "list": rows,
-                        "total": total,
-                        "page": page,
-                        "page_size": page_size
-                    }
-                })
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Products] 查询异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+            value = Decimal(str(data[k]))
+        except InvalidOperation:
+            raise DomainError('请核对重量及货值') from None
+        if not value.is_finite() or not 0<value<limit or value!=round(value,scale):
+            raise DomainError(f'重量或货值必须大于零且最多 {scale} 位小数')
+        result[k] = value
+    if result.get('currency'):
+        result['currency'] = result['currency'].upper()
+        if not re.fullmatch('[A-Z]{3}',result['currency']):
+            raise DomainError('币种需使用三位字母')
+    if result.get('dimensions_cm'):
+        parts = re.split(r'[xX×*\s]+',result['dimensions_cm'])
+        if len(parts)!=3 or not all(re.fullmatch(r'\d+(?:\.\d+)?',v) and Decimal(v)>0 for v in parts):
+            raise DomainError('请按长 × 宽 × 高填写厘米数')
+    return result
 
 
-def get_product(product_id):
-    """查询单个产品详情"""
+def _images(old, files, data):
+    updates = {}
     try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute(f"""
-                    SELECT {_build_field_select()}
-                    FROM products WHERE id = %s
-                """, (product_id,))
-                row = cursor.fetchone()
-
-                if not row:
-                    return ({"status": "error", "message": "产品不存在"}), 404
-
-                return ({"status": "success", "data": row})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Products] 查询详情异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+        if files.get('main_image'):
+            updates['image_url'] = _save_product_image(files['main_image'])
+        elif data.get('remove_image')=='1':
+            updates['image_url'] = None
+        if 'keep_images' in data or files.getlist('images'):
+            saved = json.loads(old.get('image_urls') or '[]')
+            keep = json.loads(data.get('keep_images','[]')) if 'keep_images' in data else saved
+            if not isinstance(keep,list) or any(url not in saved for url in keep):
+                raise DomainError('附图已变化，请刷新')
+            if len(keep)+len(files.getlist('images'))>20:
+                raise DomainError('最多保留20张附图')
+            keep.extend(_save_product_image(f) for f in files.getlist('images') if f.filename)
+            if keep!=saved:
+                updates['image_urls'] = json.dumps(keep,ensure_ascii=False) if keep else None
+    except (ValueError,TypeError):
+        raise DomainError('请核对图片格式') from None
+    return updates
 
 
-def create_product(read_json, multipart, form_data, uploads):
-    """创建产品（支持 multipart/form-data 图片上传）"""
-    try:
-        data = form_data if multipart else (read_json() or {})
-
-        seller_sku = data.get('seller_sku', '').strip()
-        product_name = data.get('product_name', '').strip()
-
-        if not seller_sku:
-            return ({"status": "error", "message": "Seller SKU 不能为空"}), 400
-        if not product_name:
-            return ({"status": "error", "message": "产品名称不能为空"}), 400
-
-        extra = _extract_product_data(data)
-
-        # multipart 模式下处理文件上传
-        if multipart:
-            main_image = uploads.get('main_image')
-            if main_image and main_image.filename:
-                extra['image_url'] = _save_product_image(main_image)
-
-            images = uploads.getlist('images')
-            uploaded_urls = []
-            for img in images:
-                if img and img.filename:
-                    url = _save_product_image(img)
-                    if url:
-                        uploaded_urls.append(url)
-            if uploaded_urls:
-                extra['image_urls'] = json.dumps(uploaded_urls, ensure_ascii=False)
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 检查 seller_sku 是否已存在
-                cursor.execute("SELECT id FROM products WHERE seller_sku = %s", (seller_sku,))
-                if cursor.fetchone():
-                    return ({"status": "error", "message": "Seller SKU 已存在"}), 400
-
-                columns = [
-                    'seller_sku', 'product_name', 'declare_name_cn', 'declare_name_en',
-                    'remark', 'status'
-                ] + NEW_FIELDS
-                placeholders = ', '.join(['%s'] * len(columns))
-                sql = f"""
-                    INSERT INTO products ({', '.join(columns)})
-                    VALUES ({placeholders})
-                """
-                cursor.execute(sql, (
-                    seller_sku,
-                    product_name,
-                    data.get('declare_name_cn', '').strip() or None,
-                    data.get('declare_name_en', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                    data.get('status', 1),
-                    *[extra[f] for f in NEW_FIELDS]
-                ))
-                conn.commit()
-                new_id = cursor.lastrowid
-
-                return ({"status": "success", "message": "创建成功", "data": {"id": new_id}})
-        finally:
-            conn.close()
-
-    except ValueError as e:
-        return ({"status": "error", "message": str(e)}), 400
-    except Exception as e:
-        print(f"[Products] 创建异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+def save(data, files, pid=None):
+    if not isinstance(data,dict):
+        raise DomainError('请提交产品资料')
+    values = _values(data)
+    with transaction(write=True,read_committed=True) as cur:
+        old = {}
+        if pid:
+            old,_ = bindings.lock(cur,pid,data.get('revision'))
+            if not old['status']:
+                raise DomainError('请先恢复档案')
+        merged = {**old,**values}
+        if not merged.get('product_name'):
+            raise DomainError('请填写产品中文名')
+        if merged.get('declare_value') and not merged.get('currency'):
+            raise DomainError('请填写货值币种')
+        if old.get('draft') and str(data.get('confirm'))=='1':
+            if not all(merged.get(k) for k in ('declare_name_cn','declare_name_en','declare_value','currency')):
+                raise DomainError('请核对中英文申报名、货值及币种')
+            values['draft'] = 0
+        if not pid:
+            sku = str(data.get('seller_sku') or '').strip()
+            if not sku or len(sku)>255:
+                raise DomainError('请填写有效 SKU')
+            item = bindings.source(cur,positive_id(data.get('shop_id'),'店铺'),sku,
+                                   positive_id(data['listing_id'],'Listing') if data.get('listing_id') else None)
+            if data.get('listing_id') and (item['asin'] or '') != data.get('asin',''):
+                raise DomainError('Listing 已变更，请重新选择',409)
+            values.update(seller_sku=sku,asin=item['asin'])
+        values.update(_images(old,files,data))
+        changes = {k:[old.get(k),v] for k,v in values.items() if old.get(k)!=v}
+        if pid:
+            if changes:
+                sets = ','.join(k+'=%s' for k in changes)
+                cur.execute('UPDATE products SET '+sets+',revision=revision+1 WHERE id=%s',
+                            (*[values[k] for k in changes],pid))
+                bindings.log(cur,pid,'edit',changes)
+        else:
+            cur.execute('INSERT INTO products ('+','.join(values)+') VALUES ('+','.join(['%s']*len(values))+')',
+                        tuple(values.values()))
+            pid = cur.lastrowid
+            bindings.add(cur,pid,item,primary=True)
+            bindings.log(cur,pid,'create',changes)
+    return {'status':'success','data':{'id':pid},'message':'产品档案已保存'}
 
 
-def update_product(read_json, multipart, form_data, uploads, product_id):
-    """更新产品（支持 multipart/form-data 图片上传替换）"""
-    try:
-        data = form_data if multipart else (read_json() or {})
-
-        seller_sku = data.get('seller_sku', '').strip()
-        product_name = data.get('product_name', '').strip()
-
-        if not seller_sku:
-            return ({"status": "error", "message": "Seller SKU 不能为空"}), 400
-        if not product_name:
-            return ({"status": "error", "message": "产品名称不能为空"}), 400
-
-        extra = _extract_product_data(data)
-        deleted_urls = []
-
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                # 查询旧数据（含图片信息）
-                cursor.execute(f"""
-                    SELECT {_build_field_select()}
-                    FROM products WHERE id = %s
-                """, (product_id,))
-                old_product = cursor.fetchone()
-
-                if not old_product:
-                    return ({"status": "error", "message": "产品不存在"}), 404
-
-                # 检查 seller_sku 是否被其他产品占用
-                cursor.execute(
-                    "SELECT id FROM products WHERE seller_sku = %s AND id != %s",
-                    (seller_sku, product_id)
-                )
-                if cursor.fetchone():
-                    return ({"status": "error", "message": "Seller SKU 已存在"}), 400
-
-                # 解析旧多图列表
-                old_image_url = old_product.get('image_url')
-                old_image_urls_str = old_product.get('image_urls') or '[]'
-                try:
-                    old_image_urls = json.loads(old_image_urls_str) if old_image_urls_str else []
-                except Exception:
-                    old_image_urls = []
-
-                # multipart 模式下处理文件上传和保留逻辑
-                if multipart:
-                    # 主图处理
-                    main_image = uploads.get('main_image')
-                    if main_image and main_image.filename:
-                        extra['image_url'] = _save_product_image(main_image)
-                        if old_image_url and old_image_url != extra['image_url']:
-                            deleted_urls.append(old_image_url)
-                    elif 'existing_image_url' in data:
-                        # 前端显式指定保留/删除主图
-                        extra['image_url'] = data.get('existing_image_url', '').strip() or None
-                        if old_image_url and old_image_url != extra['image_url']:
-                            deleted_urls.append(old_image_url)
-                    else:
-                        # 未传文件也未指定 existing，保留原值
-                        if old_image_url:
-                            extra['image_url'] = old_image_url
-
-                    # 多图处理
-                    images = uploads.getlist('images')
-                    uploaded_urls = []
-                    for img in images:
-                        if img and img.filename:
-                            url = _save_product_image(img)
-                            if url:
-                                uploaded_urls.append(url)
-
-                    # 保留的已有图片
-                    if 'existing_image_urls' in data:
-                        existing_str = data.get('existing_image_urls', '[]').strip()
-                        try:
-                            existing_urls = json.loads(existing_str) if existing_str else []
-                        except Exception:
-                            existing_urls = []
-                    else:
-                        existing_urls = old_image_urls
-
-                    # 合并：保留的旧图 + 新上传（去重保序）
-                    merged = list(dict.fromkeys(existing_urls + uploaded_urls))
-                    extra['image_urls'] = json.dumps(merged, ensure_ascii=False) if merged else None
-
-                    # 找出被删除的旧图
-                    for old_url in old_image_urls:
-                        if old_url not in merged:
-                            deleted_urls.append(old_url)
-                else:
-                    # JSON 模式下：如果前端传了 image_url / image_urls 直接用；
-                    # 如果没传（None），则保留原值
-                    if extra.get('image_url') is None and old_image_url:
-                        extra['image_url'] = old_image_url
-                    new_urls_str = extra.get('image_urls')
-                    if new_urls_str:
-                        try:
-                            new_urls = json.loads(new_urls_str) if new_urls_str else []
-                        except Exception:
-                            new_urls = []
-                        for old_url in old_image_urls:
-                            if old_url not in new_urls:
-                                deleted_urls.append(old_url)
-                    else:
-                        # 没传 image_urls，保留原值
-                        if old_image_urls:
-                            extra['image_urls'] = old_image_urls_str
-
-                set_clause = ', '.join([
-                    'seller_sku=%s', 'product_name=%s', 'declare_name_cn=%s',
-                    'declare_name_en=%s', 'remark=%s', 'status=%s'
-                ] + [f"{f}=%s" for f in NEW_FIELDS])
-                sql = f"""
-                    UPDATE products
-                    SET {set_clause}
-                    WHERE id = %s
-                """
-                cursor.execute(sql, (
-                    seller_sku,
-                    product_name,
-                    data.get('declare_name_cn', '').strip() or None,
-                    data.get('declare_name_en', '').strip() or None,
-                    data.get('remark', '').strip() or None,
-                    data.get('status', 1),
-                    *[extra[f] for f in NEW_FIELDS],
-                    product_id
-                ))
-                conn.commit()
-
-                # 异步清理被删除的旧图
-                if deleted_urls:
-                    threading.Thread(
-                        target=lambda urls: [_delete_image_file(u) for u in urls],
-                        args=(deleted_urls,),
-                        daemon=True
-                    ).start()
-
-                return ({"status": "success", "message": "更新成功"})
-        finally:
-            conn.close()
-
-    except ValueError as e:
-        return ({"status": "error", "message": str(e)}), 400
-    except Exception as e:
-        print(f"[Products] 更新异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
-
-
-def delete_product(product_id):
-    """删除产品"""
-    try:
-        conn = get_db_connection()
-        try:
-            with conn.cursor() as cursor:
-                cursor.execute("DELETE FROM products WHERE id = %s", (product_id,))
-                conn.commit()
-
-                if cursor.rowcount == 0:
-                    return ({"status": "error", "message": "产品不存在"}), 404
-
-                return ({"status": "success", "message": "删除成功"})
-        finally:
-            conn.close()
-
-    except Exception as e:
-        print(f"[Products] 删除异常: {e}")
-        return ({"status": "error", "message": str(e)}), 500
+def archive(pid, revision, restore=False):
+    with transaction(write=True,read_committed=True) as cur:
+        old,_ = bindings.lock(cur,pid,revision)
+        if restore and not old['status']:
+            cur.execute('SELECT 1 FROM product_sales WHERE id=%s', (pid,))
+            if not cur.fetchone():
+                raise DomainError('旧档案没有可核实的销售归属，请先核对关联')
+        cur.execute('UPDATE products SET status=%s,revision=revision+1 WHERE id=%s',(int(restore),pid))
+        bindings.log(cur,pid,'restore' if restore else 'archive',{'status':[old['status'],int(restore)]})
+    return {'status':'success'}

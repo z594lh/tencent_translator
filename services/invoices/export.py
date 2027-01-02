@@ -7,6 +7,7 @@ from decimal import Decimal
 from urllib.parse import urlparse
 from services.inbound.shipping import VALID, shipments_for_plan as _get_shipments_by_inbound_plan
 from core.database import get_db_connection
+from services.shops.customs import for_shipment
 from openpyxl import load_workbook
 from openpyxl.styles import Alignment, Font, Border, Side
 from openpyxl.drawing.image import Image as XLImage
@@ -64,7 +65,11 @@ def _convert_weight(value, unit):
     return float(value)
 
 
-def _fetch_shipment_invoice_data(shop_id, shipment_id):
+class DeclarationError(ValueError):
+    """仅包含可向本店操作员展示的缺失信息。"""
+
+
+def _fetch_shipment_invoice_data(shop_id, shipment_id, customs_choice=None, *, batch_versions=None):
     """
     查询货件发票导出数据
 
@@ -97,26 +102,32 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
             if not shipment_row:
                 return warehouse_id, []
             address = json.loads(shipment_row["destination_address_json"] or "{}") or {}
+            try:
+                customs = for_shipment(cursor,shop_id,address.get('countryCode'),customs_choice,batch_versions)
+            except ValueError as exc:
+                raise DeclarationError(str(exc)) from None
             cursor.execute(
                 """SELECT b.*,i.sku msku,i.quantity units,i.asin,i.fnsku
-                   FROM amazon_inbound_boxes b JOIN amazon_inbound_box_items i ON i.box_row_id=b.id
+                   FROM amazon_inbound_boxes b LEFT JOIN amazon_inbound_box_items i ON i.box_row_id=b.id
                    WHERE b.shop_id=%s AND b.shipment_id=%s ORDER BY b.box_id,b.id,i.id""",
                 (shop_id, shipment_row["shipment_id"]),
             )
             boxes = cursor.fetchall()
+            if any(not box["msku"] or (box["quantity"] or 0)<=0 or (box["units"] or 0)<=0 for box in boxes):
+                raise DeclarationError("部分箱子缺少 SKU 或有效数量，请先核对装箱明细")
             msku_set = {box["msku"] for box in boxes}
 
             product_map = {}
             if msku_set:
                 placeholders = ",".join(["%s"] * len(msku_set))
                 cursor.execute(
-                    f"""SELECT seller_sku, declare_name_en, declare_name_cn,
+                    f"""SELECT seller_sku, draft, declare_name_en, declare_name_cn,
                                material_en, material_cn, purpose, brand, model,
                                declare_value, currency, hs_code, is_electric, is_magnetic,
-                               amazon_internal_id, vat_number, eori_number, sales_url,
+                               amazon_internal_id, sales_url,
                                weight_kg, dimensions_cm, asin, image_url, fnsku
-                        FROM products WHERE seller_sku IN ({placeholders})""",
-                    tuple(msku_set),
+                        FROM product_sales WHERE shop_id=%s AND BINARY seller_sku IN ({placeholders})""",
+                    (shop_id,*msku_set),
                 )
                 for prod in cursor.fetchall():
                     product_map[prod["seller_sku"]] = prod
@@ -125,11 +136,15 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
             for box in boxes:
                 msku = box["msku"]
                 prod = product_map.get(msku, {})
-                box_qty = box.get("quantity") or 1
+                box_qty = box["quantity"]
                 item_qty = box["units"]
                 total_qty = box_qty * item_qty
-                unit_price = prod.get("declare_value") or Decimal("0")
-                total_value = float(unit_price) * total_qty
+                if (not prod or prod['draft'] or not prod['declare_name_cn'] or not prod['declare_name_en']
+                        or not prod['currency'] or (prod['declare_value'] or 0) <= 0
+                        or (box['asin'] and prod['asin'] and box['asin'] != prod['asin'])):
+                    raise DeclarationError(f"请先核对本店产品 {msku} 的关联、申报名及申报货值")
+                unit_price = prod['declare_value']
+                total_value = float(unit_price * total_qty)
 
                 results.append({
                     "image_url": prod.get("image_url") or "",
@@ -144,9 +159,9 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
                     "model": prod.get("model") or "",
                     "unit_quantity": item_qty,
                     "total_quantity": total_qty,
-                    "unit_declare_value": float(unit_price) if unit_price else 0,
+                    "unit_declare_value": float(unit_price),
                     "total_declare_value": total_value,
-                    "currency": prod.get("currency") or "USD",
+                    "currency": prod["currency"],
                     "carton_weight_kg": (
                         round(_convert_weight(box.get("weight_value"), box.get("weight_unit")), 3)
                         if _convert_weight(box.get("weight_value"), box.get("weight_unit"))
@@ -174,9 +189,9 @@ def _fetch_shipment_invoice_data(shop_id, shipment_id):
                     ),
                     "warehouse_code": warehouse_id,
                     "delivery_address": address.get("stateOrProvinceCode") or "",
-                    "country": address.get("countryCode") or "US",
-                    "vat_number": prod.get("vat_number") or "",
-                    "eori_number": prod.get("eori_number") or "",
+                    "country": address.get("countryCode") or "",
+                    "vat_number": customs.get("vat_number") or "",
+                    "eori_number": customs.get("eori_number") or "",
                     "sales_url": prod.get("sales_url") or "",
                     "product_weight_kg": float(prod.get("weight_kg")) if prod.get("weight_kg") else "",
                     "product_dimensions": prod.get("dimensions_cm") or "",

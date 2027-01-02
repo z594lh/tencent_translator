@@ -1,5 +1,6 @@
 """选品批次、趋势与导入导出。"""
 from core.database import get_db_connection
+from services.permissions.shop_scope import current as shop_scope
 import csv
 import io
 from datetime import datetime
@@ -280,7 +281,9 @@ def product_board_trend(query_args):
                 cursor.execute(f"""
                     SELECT pb.*, p.product_name as system_product_name
                     FROM product_board pb
-                    LEFT JOIN products p ON pb.asin = p.asin
+                    LEFT JOIN (SELECT asin,MIN(product_name) product_name FROM product_sales
+                        WHERE {shop_scope().condition('shop_id')} GROUP BY asin HAVING COUNT(DISTINCT id)=1
+                    ) p ON BINARY pb.asin=BINARY p.asin
                     WHERE pb.asin IN ({placeholders})
                     ORDER BY pb.asin, pb.created_at ASC
                 """, tuple(asins))

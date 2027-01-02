@@ -322,8 +322,8 @@ def _load_fnsku_sku_map(shop_id):
                       "WHERE shop_id=%s AND fn_sku IS NOT NULL AND fn_sku != ''", (shop_id,))
             for r in c.fetchall():
                 mapping[r["fn_sku"]] = r["seller_sku"]
-            c.execute("SELECT fnsku, seller_sku FROM products "
-                      "WHERE fnsku IS NOT NULL AND fnsku != ''")
+            c.execute("SELECT fnsku, seller_sku FROM product_sales "
+                      "WHERE shop_id=%s AND fnsku IS NOT NULL AND fnsku != ''",(shop_id,))
             for r in c.fetchall():
                 mapping.setdefault(r["fnsku"], r["seller_sku"])
     finally:

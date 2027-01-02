@@ -6,15 +6,15 @@ from integrations.wecom import send_markdown
 from services.business_reports.calendar import ORDER_STORAGE
 
 
-def _product_names(items):
+def _product_names(shop_id, items):
     """中文名为可选展示字段。按 SKU 和 ASIN 同时匹配，查询失败仍可发送原 SKU。"""
     pairs = tuple({(item['seller_sku'], item['asin']) for item in items})
     if not pairs:
         return {}
     try:
         with transaction() as cur:
-            cur.execute("""SELECT seller_sku, asin, product_name FROM products
-                           WHERE (seller_sku, asin) IN %s""", (pairs,))
+            cur.execute("""SELECT seller_sku, asin, product_name FROM product_sales
+                           WHERE shop_id=%s AND (seller_sku, asin) IN %s""", (shop_id,pairs))
             return {(r['seller_sku'], r['asin']): (r['product_name'] or '').strip()
                     for r in cur.fetchall()}
     except Exception as exc:
@@ -23,10 +23,10 @@ def _product_names(items):
 
 
 def on_inventory_stock_changed(shop: str, sku: str, asin: str,
-                               product_name: str, old_qty: int, new_qty: int):
+                               product_name: str, old_qty: int, new_qty: int, *, shop_id):
     if not (old_qty == 0 < new_qty or new_qty == 0 < old_qty):
         return True
-    cn = _product_names([{'seller_sku': sku, 'asin': asin}]).get((sku, asin))
+    cn = _product_names(shop_id, [{'seller_sku': sku, 'asin': asin}]).get((sku, asin))
     name = f"{cn}-{product_name}" if cn else product_name or sku
     title = "🟢 库存恢复" if new_qty else "🔴 库存断货"
     return send_markdown(
@@ -39,11 +39,11 @@ def on_inventory_stock_changed(shop: str, sku: str, asin: str,
     )
 
 
-def on_order_new(shop, order_id, order_status, buyer_name, purchase_date, zone, lines):
+def on_order_new(shop, order_id, order_status, buyer_name, purchase_date, zone, lines, *, shop_id):
     # 复用本次提交的明细。待发货时已发货量通常为零，通知按订购数量展示。
     local_time = purchase_date.replace(tzinfo=ORDER_STORAGE).astimezone(zone).strftime('%Y-%m-%d %H:%M:%S %Z')
     item_count = sum(item['quantity_ordered'] for item in lines)
-    names = _product_names(lines)
+    names = _product_names(shop_id, lines)
     parts = []
     for item in lines:
         sku = item['seller_sku']

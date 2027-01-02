@@ -366,7 +366,7 @@ def advertising_daily_tree(query_args):
                            CASE WHEN SUM(r.sales_30d)>0 THEN SUM(r.ad_spend)/SUM(r.sales_30d)*100 ELSE 0 END acos_30d,
                            CASE WHEN SUM(r.ad_spend)>0 THEN SUM(r.sales_30d)/SUM(r.ad_spend) ELSE 0 END roas_30d
                     FROM report_advertising r
-                    LEFT JOIN products p ON p.seller_sku = r.sku AND p.asin = r.asin AND p.status = 1
+                    LEFT JOIN product_sales p ON p.shop_id=r.shop_id AND p.seller_sku=r.sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY r.sku AND BINARY p.asin=BINARY r.asin AND p.status = 1
                     WHERE r.report_type='daily' AND r.dimension_type='asin'
                       AND r.asin != ''
                       AND r.shop_id IN %s AND {group_expr} IN %s
@@ -537,9 +537,9 @@ def advertising_daily_products(query_args, date, campaign_id, ad_group_id):
         try:
             where_clauses = ["report_type = 'daily'", "dimension_type = 'asin'", "report_date = %s", "campaign_id = %s", "ad_group_id = %s"]
             params = [date, campaign_id, ad_group_id]
-            where_clauses.append(shop_scope().condition('shop_id'))
+            where_clauses.append(shop_scope().condition('r.shop_id'))
             if shop_id is not None:
-                where_clauses.append("shop_id = %s"); params.append(shop_id)
+                where_clauses.append("r.shop_id = %s"); params.append(shop_id)
             where_sql = "WHERE " + " AND ".join(where_clauses)
 
             with conn.cursor() as cursor:
@@ -550,7 +550,7 @@ def advertising_daily_products(query_args, date, campaign_id, ad_group_id):
                            r.orders_7d, r.sales_7d, r.acos_7d, r.roas_7d,
                            r.orders_30d, r.sales_30d, r.acos_30d, r.roas_30d
                     FROM report_advertising r
-                    LEFT JOIN products p ON p.seller_sku = r.sku AND p.asin = r.asin AND p.status = 1
+                    LEFT JOIN product_sales p ON p.shop_id=r.shop_id AND p.seller_sku=r.sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY r.sku AND BINARY p.asin=BINARY r.asin AND p.status = 1
                     {where_sql}
                     ORDER BY r.ad_spend DESC
                 """, params)

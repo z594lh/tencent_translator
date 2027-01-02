@@ -5,94 +5,80 @@ from services.incident_center import check, report
 from services.incident_center.business import sync_result
 from services.shops.clients import get_sp_api_client
 from core.database import get_db_connection
+from core.validation import DomainError
+from services.permissions.shop_scope import current, resolve
+from services.products import bindings
+from services.products.suggestions import MISSING_SQL
 from services.listings import product_sync as listing_product_sync
 from services.listings.repository import sync_listings_to_db, _get_listing_detail_from_db
 
 
-def _sync_product_from_listing(shop_id, sku, decl_info=None):
-    """核对指定店铺的本地Listing，再委托共用服务同步产品，保留原调用入口。"""
-    return listing_product_sync.sync_from_listing(sku, _get_listing_detail_from_db(shop_id, sku), decl_info)
+def _sync_product_from_listing(shop_id, sku, *, actor_id=None):
+    listing = _get_listing_detail_from_db(shop_id, sku, product_only=True)
+    return listing_product_sync.sync_from_listing(sku, listing, actor_id=actor_id)
 
 
-def _auto_sync_products(shop_id, skus, *, market='', scope=''):
-    """新增Listing按父体分组同步产品，保留已有资料，新子体复用首次有效申报信息。"""
-    if not skus:
-        return
-
+def _auto_sync_products(shop_id, skus, *, market='', scope='', actor_id=None):
+    """每批只取未建档或有空项的非父体。同档案优先初始关联，每批至多请求一次。"""
+    if skus==[]:
+        return 0
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
-            placeholders = ','.join(['%s'] * len(skus))
-            cursor.execute(
-                f"SELECT sku, parentage_level, parent_sku FROM amazon_listings WHERE shop_id = %s AND is_deleted=0 AND marketplace_id=(SELECT marketplace_id COLLATE utf8mb4_unicode_ci FROM amazon_shops WHERE id=%s) AND sku IN ({placeholders})",
-                [shop_id, shop_id] + list(skus)
-            )
+            access = resolve(cursor,actor_id) if actor_id else bindings.actor(cursor)
+            access.require(shop_id)
+            clause = ' AND BINARY l.sku IN %s' if skus else ''
+            cursor.execute(f"""SELECT l.sku,b.product_id FROM amazon_listings l
+                JOIN amazon_shops s ON s.id=l.shop_id AND s.status=1
+                AND BINARY l.marketplace_id=BINARY s.marketplace_id AND BINARY l.seller_id=BINARY s.seller_id
+                LEFT JOIN product_listing_bindings b ON b.shop_id=l.shop_id AND b.seller_sku=l.sku COLLATE utf8mb4_bin
+                LEFT JOIN products p ON p.id=b.product_id
+                LEFT JOIN product_manual_links m ON m.shop_id=l.shop_id AND m.seller_sku=l.sku COLLATE utf8mb4_bin
+                WHERE l.shop_id=%s AND (%s='' OR l.marketplace_id=%s) AND l.is_deleted=0
+                AND LOWER(TRIM(IFNULL(l.parentage_level,''))) NOT IN ('parent','variation_parent')
+                AND ((b.id IS NULL AND m.shop_id IS NULL) OR
+                  (p.status=1 AND BINARY b.seller_id=BINARY s.seller_id AND BINARY b.marketplace_id=BINARY s.marketplace_id
+                   AND (NULLIF(b.asin,'') IS NULL OR BINARY l.asin=BINARY b.asin)
+                   AND (p.ai_fill_until IS NULL OR p.ai_fill_until<=UTC_TIMESTAMP(6))
+                   AND ({MISSING_SQL}) AND {bindings.complete_scope(access)}))
+                {clause} ORDER BY b.is_primary DESC,l.id""",
+                (shop_id,market,market,tuple(skus)) if skus else (shop_id,market,market))
             rows = cursor.fetchall()
     finally:
         conn.close()
-
-    child_by_parent = {}
-    failed_skus = []
+    failed = []
+    seen = set()
     for row in rows:
-        level = (row.get('parentage_level') or '').strip().lower()
-        parent_sku = (row.get('parent_sku') or '').strip()
         sku = row['sku']
-
-        if level == 'parent' or level == 'variation_parent':
-            print(f"[AutoSync] 跳过父体 [{sku}]")
-            continue
-
-        if not parent_sku:
-            child_by_parent[(None, sku)] = [sku]
-        else:
-            child_by_parent.setdefault(parent_sku, []).append(sku)
-
-    print(f"[AutoSync][shop_id={shop_id}] 开始异步同步产品，共 {len(child_by_parent)} 个分组...")
-
-    for parent_sku, child_skus in child_by_parent.items():
-        if not child_skus:
-            continue
-        first_sku = child_skus[0]
-
+        if row['product_id']:
+            if row['product_id'] in seen:
+                continue
+            seen.add(row['product_id'])
         try:
-            result = _sync_product_from_listing(shop_id, first_sku)
-            if result.get("status") != "success":
-                failed_skus.append(first_sku)
-            action = result.get('data', {}).get('action', '?') if result.get('status') == 'success' else 'error'
-            print(f"[AutoSync][shop_id={shop_id}] 产品同步 [{first_sku}]: {action}")
-            decl_info = result.get('decl_info') if result.get('status') == 'success' else None
-        except Exception as e:
-            failed_skus.append(first_sku)
-            print(f"[AutoSync][shop_id={shop_id}] 产品同步异常 [{first_sku}]: {type(e).__name__}")
-            decl_info = None
-
-        for sku in child_skus[1:]:
-            try:
-                result = _sync_product_from_listing(shop_id, sku, decl_info=decl_info)
-                if not decl_info and result.get('status') == 'success':
-                    decl_info = result.get('decl_info')
-                if result.get("status") != "success":
-                    failed_skus.append(sku)
-                action = result.get('data', {}).get('action', '?') if result.get('status') == 'success' else 'error'
-                print(f"[AutoSync][shop_id={shop_id}] 产品同步 [{sku}]: {action}")
-            except Exception as e:
-                failed_skus.append(sku)
-                print(f"[AutoSync][shop_id={shop_id}] 产品同步异常 [{sku}]: {type(e).__name__}")
-
-    print(f"[AutoSync][shop_id={shop_id}] 异步产品同步完成")
-    if failed_skus:
+            result = _sync_product_from_listing(shop_id,sku,actor_id=actor_id)
+            if result.get('status')!='success':
+                failed.append(sku)
+        except DomainError as exc:
+            if exc.status == 403:
+                raise
+            if exc.status != 409:
+                failed.append(sku)
+        except Exception:
+            failed.append(sku)
+    if failed:
         check('listing',None,[dict(code='product_sync',title='关联商品同步失败',ref=sku,sku=sku)
-                              for sku in failed_skus],shop_id=shop_id,market=market,scope=scope)
-    return len(failed_skus)
+              for sku in failed],shop_id=shop_id,market=market,scope=scope)
+    return len(failed)
 
 
-def _sync_linked_products(shop_id, skus, market, scope):
-    # 新增商品只在首次刊登时处理，下次全量同步不能替代本批商品的复核。
+def _sync_linked_products(shop_id, skus, market, scope, actor_id):
     try:
-        return _auto_sync_products(shop_id, skus, market=market, scope=scope) or 0
+        return _auto_sync_products(shop_id, skus, market=market, scope=scope, actor_id=actor_id) or 0
+    except DomainError:
+        raise
     except Exception as exc:
         report('listing','product_interrupted','关联商品同步中断',shop_id=shop_id,market=market,
-               scope=scope,ref=skus,qty=len(skus),error=exc)
+               scope=scope,ref=skus or shop_id,qty=len(skus or []),error=exc)
         raise
 
 
@@ -102,7 +88,7 @@ def required_data(included):
     return list(dict.fromkeys(['summaries', 'attributes', 'issues', *(included or [])]))
 
 
-def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_async=True, progress=None, expected_scope=None):
+def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_async=True, progress=None, expected_scope=None, actor_id=None):
     """
     同步 Listing 数据到数据库（自动处理分页）
     sync_products_async=True: 后台线程异步同步产品表（适合前端接口，秒返）
@@ -171,20 +157,23 @@ def _sync_listings(shop_id, included_data=None, page_size=20, sync_products_asyn
         deleted_count = full.get('deleted', 0) if full is not None and not error else 0
 
         product_failures = 0
-        if new_skus and not error:
+        candidates = (full.get('product_candidates',new_skus) if full is not None
+                      else [item['sku'] for item in all_items])
+        actor_id = actor_id or current().actor or None
+        if not error and candidates:
             if sync_products_async:
-                print(f"[Listing Sync][shop_id={shop_id}] 检测到 {len(new_skus)} 个新增 Listing，后台异步同步到产品表...")
+                print(f"[Listing Sync][shop_id={shop_id}] 核对 {len(candidates)} 个销售 SKU，后台异步同步到产品表...")
                 threading.Thread(
                     target=_sync_linked_products,
-                    args=(shop_id, new_skus, marketplace_id, (seller_id, binding)),
+                    args=(shop_id, candidates, marketplace_id, (seller_id, binding), actor_id),
                     daemon=True
                 ).start()
             else:
-                print(f"[Listing Sync][shop_id={shop_id}] 检测到 {len(new_skus)} 个新增 Listing，同步到产品表...")
+                print(f"[Listing Sync][shop_id={shop_id}] 核对 {len(candidates)} 个销售 SKU，同步到产品表...")
                 try:
-                    product_failures = _sync_linked_products(shop_id, new_skus, marketplace_id, (seller_id, binding))
+                    product_failures = _sync_linked_products(shop_id, candidates, marketplace_id, (seller_id, binding), actor_id)
                 except Exception:
-                    product_failures = len(new_skus)
+                    product_failures = len(candidates)
 
         sync_result('listing','sync','Listing 同步失败',shop_id,bool(error),
                     market=marketplace_id,scope=(seller_id,binding))

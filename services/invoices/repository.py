@@ -5,12 +5,13 @@ import uuid
 from datetime import datetime, timedelta
 from core.database import get_db_connection
 from services.incident_center import report
+from services.shops.customs import validate_choice
 
 
 INVOICE_TASK_DIR = os.path.join('static', 'shipping_invoice_templates', 'task')
 
 
-def _create_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
+def _create_invoice_task(task_id, shop_id, inbound_plan_id, provider_id, customs_choice=None):
     """
     创建发票整理任务记录
 
@@ -23,11 +24,12 @@ def _create_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
     conn = get_db_connection()
     try:
         with conn.cursor() as cursor:
+            validate_choice(cursor,shop_id,customs_choice)
             expired_at = datetime.now() + timedelta(hours=24)
             cursor.execute(
-                """INSERT INTO fba_invoice_tasks (id, shop_id, inbound_plan_id, provider_id, status, progress, expired_at)
-                   VALUES (%s, %s, %s, %s, 'pending', 0, %s)""",
-                (task_id, shop_id, inbound_plan_id, provider_id, expired_at)
+                """INSERT INTO fba_invoice_tasks (id, shop_id, inbound_plan_id, provider_id, customs_choice, status, progress, expired_at)
+                   VALUES (%s, %s, %s, %s, %s, 'pending', 0, %s)""",
+                (task_id, shop_id, inbound_plan_id, provider_id, customs_choice or None, expired_at)
             )
             conn.commit()
     finally:
@@ -71,12 +73,21 @@ def _update_invoice_task(task_id, status=None, progress=None, message=None, resu
                 tuple(values + [task_id])
             )
             conn.commit()
+            account = None
+            if status == 'failed':
+                try:
+                    cursor.execute("""SELECT t.shop_id,s.marketplace_id,s.seller_id FROM fba_invoice_tasks t
+                        LEFT JOIN amazon_shops s ON s.id=t.shop_id WHERE t.id=%s""",(task_id,))
+                    account = cursor.fetchone()
+                except Exception:
+                    # 诊断失败不得改变已提交的任务状态，降级为仅管理员可见。
+                    account = None
     finally:
         conn.close()
-
-
     if status == 'failed':
-        report('files','invoice_failed','发票导出失败',job_id=task_id)
+        account = account or dict(shop_id=0,marketplace_id='',seller_id='')
+        report('files','invoice_failed','发票导出失败',job_id=task_id,ref=task_id,
+               shop_id=account['shop_id'],market=account['marketplace_id'],scope=account['seller_id'])
 
 
 def _get_invoice_task(task_id):
@@ -220,13 +231,13 @@ def _retry_invoice_task_db(task_id):
                 return False, "只能重试 failed 或 cancelled 状态的任务"
 
             cursor.execute(
-                """SELECT shop_id, inbound_plan_id, provider_id FROM fba_invoice_tasks WHERE id = %s""",
+                """SELECT shop_id, inbound_plan_id, provider_id,customs_choice FROM fba_invoice_tasks WHERE id = %s""",
                 (task_id,)
             )
             orig = cursor.fetchone()
             new_task_id = str(uuid.uuid4())
             _cleanup_old_invoice_tasks()
-            _create_invoice_task(new_task_id, orig['shop_id'], orig['inbound_plan_id'], orig['provider_id'])
+            _create_invoice_task(new_task_id, orig['shop_id'], orig['inbound_plan_id'], orig['provider_id'],orig['customs_choice'])
             conn.commit()
             return True, new_task_id
     finally:
@@ -250,7 +261,7 @@ def _pick_pending_invoice_task():
     try:
         with conn.cursor() as cursor:
             cursor.execute(
-                """SELECT id, shop_id, inbound_plan_id, provider_id, status, progress, message, result_path,
+                """SELECT id, shop_id, inbound_plan_id, provider_id, customs_choice, status, progress, message, result_path,
                           created_at, completed_at, expired_at
                    FROM fba_invoice_tasks
                    WHERE status = 'pending'

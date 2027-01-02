@@ -1,6 +1,7 @@
 """定价计算树与成本试算。"""
 from decimal import Decimal
 from core.database import get_db_connection
+from services.shops.scope import _require_shop_id_from_body
 from services.selling_prices import resolve as resolve_selling_price
 from services.costing.profit import get_unit_costs, get_unit_costs_with_api, get_exchange_rate, calculate_suggested_price, calculate_profit_rate
 
@@ -50,7 +51,7 @@ def _build_calc_node(variable_name, variable_label, variable_value=None, formula
     }
 
 
-def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
+def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku, shop_id):
     """
     构建固定成本子树，返回 (fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info)
     """
@@ -82,8 +83,8 @@ def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
         "purchase_cost_usd", VARIABLE_LABELS.get("purchase_cost_usd"),
         f"{float(costs.purchase_cost_usd):.2f}",
         f"purchase_cost_cny({float(costs.purchase_cost_cny):.2f}) * exchange_rate({float(exchange_rate):.6f})",
-        source_table="products", source_field="purchase_cost",
-        source_condition=f"WHERE seller_sku = '{seller_sku}' LIMIT 1",
+        source_table="product_sales", source_field="purchase_cost",
+        source_condition=f"店铺 {shop_id} · SKU {seller_sku}",
         source_value=f"{float(costs.purchase_cost_cny):.2f}",
         is_leaf=1,
     )
@@ -106,8 +107,8 @@ def _build_fixed_cost_subtree(cursor, costs, exchange_rate, seller_sku):
             "sku_weight_kg", VARIABLE_LABELS.get("sku_weight_kg"),
             f"{float(sku_w):.4f}" if sku_w is not None else None,
             None,
-            source_table="products", source_field="weight_kg",
-            source_condition=f"WHERE seller_sku = '{seller_sku}' LIMIT 1",
+            source_table="product_sales", source_field="weight_kg",
+            source_condition=f"店铺 {shop_id} · SKU {seller_sku}",
             source_value=f"{float(sku_w):.4f}" if sku_w is not None else None,
             is_leaf=1,
         ),
@@ -244,7 +245,7 @@ def _calculate_with_tree(cursor, seller_sku, target_profit_rate, ad_rate, refund
         costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
 
     fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info = _build_fixed_cost_subtree(
-        cursor, costs, exchange_rate, seller_sku
+        cursor, costs, exchange_rate, seller_sku, shop_id
     )
 
     variable_rate = costs.commission_rate + ad_rate + refund_rate
@@ -317,7 +318,7 @@ def _calculate_profit_rate_with_tree(cursor, seller_sku, selling_price, ad_rate,
         costs = get_unit_costs(cursor, seller_sku, exchange_rate, shop_id=shop_id)
 
     fixed_cost_usd, fixed_cost_node, headway_detail, waybill_info = _build_fixed_cost_subtree(
-        cursor, costs, exchange_rate, seller_sku
+        cursor, costs, exchange_rate, seller_sku, shop_id
     )
 
     price_result = calculate_profit_rate(
@@ -380,7 +381,7 @@ def calculate_price(read_json):
        target_profit_rate   必填  目标利润率(小数)
        ad_rate              必填  广告费率(TACOS = 广告费/总销售额)
        refund_rate          必填  退货率
-       shop_id              可选  店铺ID，传则自动取当前售价调 Amazon API 获取实时费率
+       shop_id              必填  店铺ID，传则自动取当前售价调 Amazon API 获取实时费率
     """
     try:
         data = read_json() or {}
@@ -399,12 +400,10 @@ def calculate_price(read_json):
         ad_rate = Decimal(str(data.get('ad_rate', 0.20)))
         refund_rate = Decimal(str(data.get('refund_rate', 0.03)))
 
-        shop_id = data.get('shop_id')
-        if shop_id is not None:
-            try:
-                shop_id = int(shop_id)
-            except (ValueError, TypeError):
-                return ({"status": "error", "message": "shop_id 必须是整数"}), 400
+        try:
+            shop_id = _require_shop_id_from_body(data)
+        except ValueError:
+            return ({"status":"error","message":"请选择销售 SKU 所属店铺"}), 400
 
         conn = get_db_connection()
         try:
@@ -453,7 +452,7 @@ def calculate_profit_rate_api(read_json):
       selling_price    必填  实际售价(USD)
       ad_rate          可选  广告费率(TACOS = 广告费/总销售额)，默认 0.20
       refund_rate      可选  退货率，默认 0.03
-      shop_id          可选  店铺ID，传则自动调 Amazon API 获取实时费率
+      shop_id          必填  店铺ID，传则自动调 Amazon API 获取实时费率
     """
     try:
         data = read_json() or {}
@@ -472,12 +471,10 @@ def calculate_profit_rate_api(read_json):
         ad_rate = Decimal(str(data.get('ad_rate', 0.20)))
         refund_rate = Decimal(str(data.get('refund_rate', 0.03)))
 
-        shop_id = data.get('shop_id')
-        if shop_id is not None:
-            try:
-                shop_id = int(shop_id)
-            except (ValueError, TypeError):
-                return ({"status": "error", "message": "shop_id 必须是整数"}), 400
+        try:
+            shop_id = _require_shop_id_from_body(data)
+        except ValueError:
+            return ({"status":"error","message":"请选择销售 SKU 所属店铺"}), 400
 
         conn = get_db_connection()
         try:

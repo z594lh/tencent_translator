@@ -56,10 +56,10 @@ def _get_active_shops(cursor, shop_id=None):
 
 
 def _shop_products(cursor, sid, sku=None):
-    # 全局商品字典只补本店在售及历史 Listing，避免把其他店的无销量商品写入本店。
-    cursor.execute("""SELECT p.asin,p.seller_sku AS sku,p.product_name FROM products p
-        WHERE p.status=1 AND p.asin IS NOT NULL AND p.asin<>''
+    # 店铺产品关联只补本店在售及历史 Listing，避免把其他店的无销量商品写入本店。
+    cursor.execute("""SELECT p.asin,p.seller_sku AS sku,p.product_name FROM product_sales p
+        WHERE p.shop_id=%s AND p.status=1 AND p.asin IS NOT NULL AND p.asin<>''
         AND EXISTS (SELECT 1 FROM amazon_listings l WHERE l.shop_id=%s
             AND l.marketplace_id='ATVPDKIKX0DER' AND BINARY l.sku=p.seller_sku AND BINARY l.asin=p.asin)
-        AND (%s IS NULL OR p.seller_sku=%s)""",(sid,sku,sku))
+        AND (%s IS NULL OR BINARY p.seller_sku=BINARY %s)""",(sid,sid,sku,sku))
     return list(cursor.fetchall())

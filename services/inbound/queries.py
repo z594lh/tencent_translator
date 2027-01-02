@@ -122,9 +122,9 @@ def boxes(cur, shop, filters):
         cur.execute(f"""
             SELECT i.box_row_id,i.sku msku,i.asin,i.fnsku,i.quantity,i.expiration,i.lot_code manufacturingLotCode,
                    i.label_owner labelOwner,i.prep_owner prepOwner,COALESCE(NULLIF(p.product_name,''),p.declare_name_cn) sku_name_cn
-            FROM amazon_inbound_box_items i LEFT JOIN products p ON p.seller_sku=i.sku
+            FROM amazon_inbound_box_items i LEFT JOIN product_sales p ON p.shop_id=%s AND BINARY p.seller_sku=BINARY i.sku AND (i.asin IS NULL OR BINARY p.asin=BINARY i.asin)
             WHERE i.box_row_id IN ({slots}) ORDER BY i.id
-        """, [r['id'] for r in rows])
+        """, [shop, *[r['id'] for r in rows]])
         items = defaultdict(list)
         for item in cur.fetchall():
             items[item.pop('box_row_id')].append(item)

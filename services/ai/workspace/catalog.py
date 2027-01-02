@@ -23,7 +23,7 @@ def listing(params,actor,permission):
     query=str(params.get('q','')).strip()[:100];mode=params.get('managed','all')
     if mode not in ('all','yes','no','active','paused'):raise DomainError('托管状态筛选无效',422)
     if query:
-        where+=' AND (l.asin LIKE %s OR l.sku LIKE %s OR l.item_name LIKE %s OR EXISTS (SELECT 1 FROM products p WHERE BINARY p.seller_sku=BINARY l.sku AND p.product_name LIKE %s))'
+        where+=' AND (l.asin LIKE %s OR l.sku LIKE %s OR l.item_name LIKE %s OR EXISTS (SELECT 1 FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin AND p.product_name LIKE %s))'
         args += [query+'%','%'+query+'%','%'+query+'%','%'+query+'%']
     if mode=='no':where+=' AND m.id IS NULL'
     elif mode!='all':
@@ -39,7 +39,7 @@ def listing(params,actor,permission):
         cur.execute('''SELECT l.id product_id,l.shop_id,l.marketplace_id,l.asin,l.sku,l.item_name,l.main_image_url,s.shop_name,
             m.id,m.enabled,own.owner_id,COALESCE(own.owner_count,0) owner_count,
             COALESCE(NULLIF(owner.nickname,''),owner.username) owner_name,owner.account_type owner_type,
-            (SELECT MIN(p.product_name) FROM products p WHERE BINARY p.seller_sku=BINARY l.sku) product_name
+            (SELECT MIN(p.product_name) FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin) product_name
             '''+base+where+' ORDER BY l.id DESC LIMIT %s OFFSET %s',tuple([*base_args,*args,size,(page-1)*size]));rows=cur.fetchall()
         filters=None
         if str(params.get('include_filters',''))=='1':

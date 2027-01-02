@@ -93,8 +93,8 @@ def rows(cursor, kind, shop, market, actor, day, page=1, size=20, ids=None):
         where = 'h.shop_id=%s AND h.marketplace_id=%s AND h.actor_user_id=%s AND h.requested_at >= %s AND h.requested_at < %s'
         args = [shop,market,actor,first,last]
         # 与经营SKU概况同源；标量查询不改变候选分页数量，也不依赖当前SKU负责人。
-        columns = '''h.*,(SELECT p.product_name FROM products p
-            WHERE BINARY p.seller_sku=BINARY h.sku LIMIT 1) AS product_name'''
+        columns = '''h.*,(SELECT p.product_name FROM product_sales p
+            WHERE p.shop_id=h.shop_id AND p.seller_sku=h.sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY h.sku LIMIT 1) AS product_name'''
     else:
         table = '''amazon_ads_history h LEFT JOIN amazon_ads_campaigns c ON c.campaign_id=h.campaign_id
             AND c.shop_id=h.shop_id AND c.profile_id=h.profile_id

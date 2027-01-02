@@ -57,7 +57,7 @@ def candidates(cur, actor, codes, begin, end, now, badge):
         p.shop_id,p.marketplace_id,s.shop_name,s.credential_group_id,s.region,s.ads_profile_id,
         t.id task_id,t.task_type,t.conversation_id,t.product_scope,t.scope_key,c.state,
         l.sku,m.enabled,m.current_conversation_id,m.id managed_id,
-        (SELECT MIN(pr.product_name) FROM products pr WHERE pr.seller_sku=BINARY l.sku) product_name,
+        (SELECT MIN(pr.product_name) FROM product_sales pr WHERE pr.shop_id=l.shop_id AND pr.listing_id=l.id AND pr.seller_sku=l.sku COLLATE utf8mb4_bin) product_name,
         EXISTS(SELECT 1 FROM ai_operation_daily_runs n WHERE n.managed_id=m.id
                AND n.plan_id>p.id AND n.status IN ('completed','partial','executing')) newer_daily
         FROM ai_plans p JOIN ai_tasks t ON t.plan_id=p.id AND t.status='completed' AND t.task_type IN ('chat','daily')

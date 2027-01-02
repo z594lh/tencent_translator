@@ -18,7 +18,7 @@ def listing(params):
         where+=' AND m.enabled=%s';args.append(int(params['enabled']))
     if keyword:
         where+=''' AND (m.asin LIKE %s OR s.shop_name LIKE %s OR EXISTS (
-            SELECT 1 FROM amazon_listings l LEFT JOIN products p ON BINARY p.seller_sku=BINARY l.sku
+            SELECT 1 FROM amazon_listings l LEFT JOIN product_sales p ON p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin
             WHERE l.shop_id=m.shop_id AND BINARY l.marketplace_id=BINARY m.marketplace_id AND BINARY l.asin=BINARY m.asin
             AND (l.sku LIKE %s OR p.product_name LIKE %s)))'''
         args += ['%'+keyword+'%']*4
@@ -39,7 +39,7 @@ def listing(params):
             row.update(executor_name=ai.get('nickname') or ai.get('username'),executor_status=ai.get('status'),
                        initiated_by_name=initiator.get('nickname') or initiator.get('username'))
             cur.execute('''SELECT l.sku,l.main_image_url,l.item_name,
-                (SELECT MIN(p.product_name) FROM products p WHERE BINARY p.seller_sku=BINARY l.sku) product_name
+                (SELECT MIN(p.product_name) FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin) product_name
                 FROM amazon_listings l WHERE l.shop_id=%s AND l.marketplace_id=%s AND BINARY l.asin=BINARY %s
                 AND l.is_deleted=0 AND COALESCE(LOWER(l.parentage_level),'')<>'parent' ORDER BY l.sku LIMIT 201''',
                 (row['shop_id'],row['marketplace_id'],row['asin']))

@@ -15,7 +15,7 @@ def option_ad_products(query_args):
                 where = ["r.advertised_asin != ''", shop_scope().condition("r.shop_id")]
                 params = []
                 if shop_id:
-                    where.append("shop_id = %s"); params.append(shop_id)
+                    where.append("r.shop_id = %s"); params.append(shop_id)
                 if campaign_id:
                     where.append("campaign_id = %s"); params.append(campaign_id)
                 if ad_group_id:
@@ -26,7 +26,7 @@ def option_ad_products(query_args):
                            MAX(r.advertised_sku) AS sku,
                            MAX(p.product_name) AS product_name
                     FROM amazon_ads_raw_reports r
-                    LEFT JOIN products p ON p.seller_sku = r.advertised_sku AND p.status = 1
+                    LEFT JOIN product_sales p ON p.shop_id=r.shop_id AND p.seller_sku=r.advertised_sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY r.advertised_sku AND BINARY p.asin=BINARY r.advertised_asin AND p.status = 1
                     {where_sql}
                     GROUP BY r.advertised_asin
                     ORDER BY r.advertised_asin

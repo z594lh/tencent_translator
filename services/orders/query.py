@@ -10,8 +10,8 @@ from services.business_reports.calendar import bounds, ORDER_STORAGE, BJ, as_day
 from services.business_reports.portfolio import order_sources
 from .mapper import STATES
 
-JOIN_PRODUCT = """ LEFT JOIN products p ON p.seller_sku=i.seller_sku
- AND BINARY p.seller_sku=BINARY i.seller_sku AND BINARY p.asin=BINARY i.asin """
+JOIN_PRODUCT = """ LEFT JOIN product_sales p ON p.shop_id=i.shop_id
+ AND p.seller_sku=i.seller_sku COLLATE utf8mb4_bin AND BINARY p.seller_sku=BINARY i.seller_sku AND BINARY p.asin=BINARY i.asin """
 COLUMNS = """o.shop_id,o.marketplace_id,o.amazon_order_id,o.order_status,o.purchase_date,
  o.last_update_date,o.order_total_amount,o.order_total_currency_code,o.fulfillment_channel,
  o.number_of_items_shipped,o.number_of_items_unshipped,o.is_business_order,o.is_replacement_order,

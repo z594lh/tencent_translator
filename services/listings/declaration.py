@@ -4,7 +4,7 @@ from services.ai.prompts import prompt_settings, language
 from services.ai.providers import registry
 
 
-def generate_declaration_info(listing_description: str, material_cn: str = "") -> dict:
+def generate_declaration_info(listing_description: str, material_cn: str, source: dict, fields) -> dict:
     try:
         frozen=prompt_settings.snapshot()
         spec=registry.resolve('declaration')
@@ -12,7 +12,10 @@ def generate_declaration_info(listing_description: str, material_cn: str = "") -
             parts=[language.text('external.description',description=listing_description)]
             if material_cn:
                 parts.append(language.text('external.material',material=material_cn))
-        messages=[{'role':'system','content':frozen['config']['prompts']['external_declaration']},
+            parts.append(language.text('external.variant',facts=json.dumps(source,ensure_ascii=False,default=str)))
+            parts.append(language.text('external.fields',fields=', '.join(fields)))
+        prompts = frozen['config']['prompts']
+        messages=[{'role':'system','content':prompts['external_declaration']+'\n'+prompts['external_product_name']},
                   {'role':'user','content':'\n'.join(parts)}]
         snapshot={'version_id':frozen['version_id'],'hash':frozen['hash'],'messages':messages,'model_spec':spec}
         reply,_=registry.invoke({'model_spec':spec,'messages':messages,
@@ -27,16 +30,8 @@ def generate_declaration_info(listing_description: str, material_cn: str = "") -
                 raw = raw[:-3]
 
         result = json.loads(raw)
-        return {
-            "name_cn": result.get("name_cn", ""),
-            "name_en": result.get("name_en", ""),
-            "material_cn": result.get("material_cn", material_cn),
-            "material_en": result.get("material_en", ""),
-            "hs_code": result.get("hs_code", ""),
-            "purpose": result.get("purpose", ""),
-        }
+        return {key:result.get(key) for key in fields} if isinstance(result,dict) else {}
 
-    except Exception as exc:
-        code=getattr(exc,'code',type(exc).__name__)
-        return {"name_cn":"","name_en":"","material_cn":material_cn,"material_en":"","hs_code":"","purpose":"",
-                "error":"申报资料生成失败，请核对模型配置和用量记录（"+str(code)+"）"}
+    except Exception:
+        # 调用方按店铺和 SKU 统一上报未生成的字段，不传递模型原文。
+        return {}

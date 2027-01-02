@@ -55,8 +55,8 @@ def attach_cost_prices(cur, rows):
             marks = ','.join(['%s'] * len(batch))
             cur.execute(f"""SELECT l.id,p.purchase_cost,p.weight_kg,f.currency,f.real_scope_id,
                        f.real_fba_fee,f.real_commission_rate,f.fba_fee,f.commission_rate
-                FROM amazon_listings l JOIN products p
-                  ON p.seller_sku=l.sku COLLATE utf8mb4_general_ci AND BINARY p.seller_sku=BINARY l.sku
+                FROM amazon_listings l JOIN product_sales p
+                  ON p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin
                  AND p.status=1 AND BINARY p.asin=BINARY l.asin
                 LEFT JOIN amazon_product_fees f ON f.shop_id=l.shop_id AND BINARY f.sku=BINARY l.sku
                  AND (NULLIF(f.asin,'') IS NULL OR BINARY f.asin=BINARY l.asin)

@@ -63,7 +63,7 @@ def export_shipment_invoice(shipment_id):
             provider_id = int(provider_id)
         except ValueError:
             return jsonify({"status": "error", "message": "provider_id 必须是整数"}), 400
-        _, data = _fetch_shipment_invoice_data(shop_id=shop_id, shipment_id=shipment_id)
+        _, data = _fetch_shipment_invoice_data(shop_id=shop_id, shipment_id=shipment_id, customs_choice=request.args.get("customs_choice"))
         if not data:
             return jsonify({"status": "error", "message": "该货件没有箱子数据"}), 404
 
@@ -131,7 +131,7 @@ def submit_invoice_organize_task():
 
         _cleanup_old_invoice_tasks()
         task_id = str(uuid.uuid4())
-        _create_invoice_task(task_id, shop_id, inbound_plan_id, provider_id)
+        _create_invoice_task(task_id, shop_id, inbound_plan_id, provider_id, data.get("customs_choice"))
 
         return jsonify({
             "status": "success",
@@ -139,8 +139,10 @@ def submit_invoice_organize_task():
             "data": {"task_id": task_id}
         })
 
+    except ValueError as exc:
+        return jsonify(status="error",message=str(exc)),400
     except Exception as e:
-        print(f"[Invoice Organize] 提交任务异常: {e}")
+        print(f"[Invoice Organize] 提交任务异常: {type(e).__name__}")
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
@@ -318,8 +320,10 @@ def retry_invoice_organize_task(task_id):
         if not success:
             return jsonify({"status": "error", "message": result}), 400
         return jsonify({"status": "success", "message": "任务已重新提交", "data": {"task_id": result}})
-    except Exception as e:
-        return jsonify({"status": "error", "message": str(e)}), 500
+    except ValueError:
+        return jsonify(status='error',message='清关资料已变更，请新建任务重新选择'),400
+    except Exception:
+        return jsonify(status='error',message='重试失败，请核对任务'),500
 
 
 # ============================================================

@@ -5,7 +5,6 @@
   GET  /api/options/shops                     店铺列表
   GET  /api/options/suppliers                 供应商列表
   GET  /api/options/products                  产品列表
-  GET  /api/options/products/categories        产品分类列表
   GET  /api/options/logistics-providers       货代列表
   GET  /api/options/users                     用户列表
   GET  /api/options/amazon/warehouses         FBA 仓库列表（?shop_id=）
@@ -44,7 +43,6 @@ _OPTION_PAGES = {
     'option_suppliers': {'suppliers:page', 'purchase_orders:page'},
     'option_products': {'products:page', 'amazon_orders:page', 'fba_tools:generate', 'pricing:calculate',
                         'purchase_orders:page'},
-    'option_product_categories': {'products:page', 'products_categories:page'},
     'option_logistics_providers': {'logistics_providers:page', 'logistics_waybills:page',
                                    'amazon_inbound_plans:page', 'amazon_invoice_export:export', 'fba_tools:generate'},
     'option_users': {'transactions:page', 'system:user_manage'},
@@ -97,7 +95,6 @@ def private_options(response):
 
 
 # ============================================================
-# 产品分类 — 旧端点 GET /api/products/categories
 # ============================================================
 
 
@@ -182,9 +179,6 @@ def option_products():
     return procurement_options.option_products()
 
 
-@options_bp.route('/products/categories', methods=['GET'])
-def option_product_categories():
-    return procurement_options.option_product_categories()
 
 
 @options_bp.route('/logistics-providers', methods=['GET'])

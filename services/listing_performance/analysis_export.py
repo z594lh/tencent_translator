@@ -114,7 +114,7 @@ def source_data(cursor, shop, market, sku, last, profile):
         WHERE shop_id=%s AND BINARY sku=BINARY %s AND report_date BETWEEN %s AND %s ORDER BY report_date,id''',
                        (shop, sku, first, last), 30)
     listings = bounded(cursor, '''SELECT l.sku,l.asin,l.parent_sku,
-        (SELECT p.product_name FROM products p WHERE BINARY p.seller_sku=BINARY l.sku LIMIT 1) AS product_name
+        (SELECT p.product_name FROM product_sales p WHERE p.shop_id=l.shop_id AND p.listing_id=l.id AND p.seller_sku=l.sku COLLATE utf8mb4_bin LIMIT 1) AS product_name
         FROM amazon_listings l WHERE l.shop_id=%s
         AND BINARY l.marketplace_id=BINARY %s AND l.is_deleted=0
         AND COALESCE(LOWER(l.parentage_level),'')<>'parent' ''', (shop, market))
@@ -381,8 +381,8 @@ def unit_profit_reference(cursor, shop, market, sku):
         result['warnings'].append(model_text('pricing.selling_price_unavailable', reasons=','.join(price_result['reason_codes'])))
         return result
     result.update(price=price_result['unit_price'], updated_at=price_result['evidence'].get('captured_at'))
-    # 原成本函数按全局产品SKU读取，先排除大小写/重复记录歧义，不擅自改变底层成本算法。
-    cursor.execute('SELECT seller_sku FROM products WHERE seller_sku=%s', (sku,))
+    # 按店铺查询销售身份，先排除大小写/重复记录歧义，不擅自改变底层成本算法。
+    cursor.execute('SELECT seller_sku FROM product_sales WHERE shop_id=%s AND seller_sku=%s', (shop,sku))
     products = cursor.fetchall()
     if len(products) != 1 or products[0]['seller_sku'] != sku:
         result['warnings'].append('产品SKU缺失/重复或大小写歧义，未计算利润')

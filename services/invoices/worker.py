@@ -4,11 +4,11 @@ import threading
 import time
 from datetime import datetime, timedelta
 from services.inbound.shipping import VALID, shipments_for_plan as _get_shipments_by_inbound_plan
-from services.invoices.export import _fetch_shipment_invoice_data, _build_excel
+from services.invoices.export import DeclarationError, _fetch_shipment_invoice_data, _build_excel
 from services.invoices.repository import INVOICE_TASK_DIR, _update_invoice_task, _pick_pending_invoice_task, _reset_running_invoice_tasks
 
 
-def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
+def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id, customs_choice=None):
     """
     执行发票整理任务
 
@@ -37,14 +37,16 @@ def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
 
         import zipfile
         xlsx_files = []
+        batch_versions = {}
 
         for idx, shipment in enumerate(shipments):
             shipment_id = shipment['shipment_confirmation_id']
             try:
-                _, data = _fetch_shipment_invoice_data(shop_id=shop_id, shipment_id=shipment_id)
+                _, data = _fetch_shipment_invoice_data(
+                    shop_id=shop_id, shipment_id=shipment_id, customs_choice=customs_choice,
+                    batch_versions=batch_versions)
                 if not data:
-                    print(f"[Invoice Worker] 货件 {shipment_id} 没有箱子数据，跳过")
-                    continue
+                    raise DeclarationError("部分货件缺少装箱明细，请核对后重新导出")
 
                 xlsx_io = _build_excel(data, provider_id=provider_id)
                 xlsx_path = os.path.join(task_dir, f"{shipment_id}.xlsx")
@@ -55,8 +57,9 @@ def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
                 progress = int((idx + 1) / total * 100)
                 _update_invoice_task(task_id, progress=progress,
                                      message=f'已处理 {idx + 1}/{total} 个货件')
-            except Exception as e:
-                print(f"[Invoice Worker] 货件 {shipment_id} 处理异常: {e}")
+            except DeclarationError as exc:
+                _update_invoice_task(task_id, status='failed', message=str(exc)[:500])
+                return
 
         if not xlsx_files:
             _update_invoice_task(task_id, status='failed', message='没有可导出的数据')
@@ -72,10 +75,8 @@ def _execute_invoice_task(task_id, shop_id, inbound_plan_id, provider_id):
         print(f"[Invoice Worker] 任务 {task_id} 完成: {zip_path}")
 
     except Exception as e:
-        print(f"[Invoice Worker] 任务 {task_id} 执行异常: {e}")
-        import traceback
-        traceback.print_exc()
-        _update_invoice_task(task_id, status='failed', message=str(e)[:500])
+        print(f"[Invoice Worker] 发票导出异常 {type(e).__name__}")
+        _update_invoice_task(task_id, status='failed', message='发票生成失败，未发布不完整压缩包')
 
 
 def _invoice_worker_loop(stop_event=None):
@@ -95,19 +96,17 @@ def _invoice_worker_loop(stop_event=None):
             if task:
                 print(f"[Invoice Worker] 开始执行任务: {task['id']}")
                 try:
-                    _execute_invoice_task(task['id'], task['shop_id'], task['inbound_plan_id'], task['provider_id'])
+                    _execute_invoice_task(task['id'], task['shop_id'], task['inbound_plan_id'], task['provider_id'],task.get('customs_choice'))
                 except Exception as e:
-                    print(f"[Invoice Worker] 任务 {task['id']} 执行异常: {e}")
-                    import traceback
-                    traceback.print_exc()
-                    _update_invoice_task(task['id'], status='failed', message=str(e)[:500])
+                    print(f"[Invoice Worker] 任务执行异常 {type(e).__name__}")
+                    _update_invoice_task(task['id'], status='failed', message='发票任务异常，请核对后重新生成')
             else:
                 if stop_event:
                     stop_event.wait(3)
                 else:
                     time.sleep(3)
         except Exception as e:
-            print(f"[Invoice Worker] 轮询异常: {e}")
+            print(f"[Invoice Worker] 轮询异常: {type(e).__name__}")
             if stop_event:
                 stop_event.wait(5)
             else:

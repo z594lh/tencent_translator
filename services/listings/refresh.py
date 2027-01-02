@@ -5,6 +5,8 @@ from services.shops.clients import get_sp_api_client
 from core.database import get_db_connection
 from services.listings import pricing
 from services.listings.attributes import _simplify_field_schema, _build_sync_patches
+from core.validation import DomainError
+from services.incident_center import report
 from services.listings.sync import _sync_product_from_listing, _sync_listings, required_data
 from services.listings.repository import sync_listings_to_db, _get_listing_detail_from_db, get_variant_inputs
 from services.shops.scope import _require_shop_id, _require_shop_id_from_body
@@ -101,8 +103,8 @@ def sync_single_listing(read_json, sku):
 
 def sync_listing_to_product(read_json, sku):
     """
-    将已保存的Listing固定字段同步到products，已有名称/申报资料保留且不再调用AI。
-    父体同步全部子体；仅新产品首次生成或复用同组申报信息，不覆盖已有子体的资料。
+    从当前 Listing 建档，已有资料只补充缺失字段。
+    父体同步全部子体；按各自属性补齐申报信息，不覆盖已有子体的资料。
     请求体（必填）:
         shop_id  - 店铺ID
     """
@@ -131,25 +133,22 @@ def sync_listing_to_product(read_json, sku):
             if not children:
                 return ({"status": "error", "message": f"父体 {sku} 下没有子体"}), 400
 
-            first_result = _sync_product_from_listing(shop_id, children[0])
-            if first_result.get('status') == 'error':
-                return (first_result), 500
-            decl_info = first_result.get('decl_info')
-
-            results = [first_result]
-            for child_sku in children[1:]:
+            results = []
+            for child_sku in children:
                 try:
-                    r = _sync_product_from_listing(shop_id, child_sku, decl_info=decl_info)
-                    results.append(r)
-                    if not decl_info and r.get('status') == 'success':
-                        decl_info = r.get('decl_info')
+                    results.append(_sync_product_from_listing(shop_id,child_sku))
+                except DomainError as e:
+                    results.append({"status":"error","sku":child_sku,"message":str(e)})
                 except Exception as e:
-                    results.append({"status": "error", "sku": child_sku, "message": str(e)})
+                    report('listing','product_sync','关联商品同步失败',shop_id=shop_id,market=row['marketplace_id'],
+                           scope=row['seller_id'],ref=child_sku,sku=child_sku,error=e)
+                    results.append({"status":"error","sku":child_sku,"message":"建档失败，请核对销售身份"})
 
             failed = sum(r.get('status') != 'success' for r in results)
+            pending = sum(bool(r.get('data',{}).get('missing')) for r in results)
             return ({
                 "status": "success",
-                "message": f"父体 {sku} 下 {len(children)-failed} 个子体已同步，{failed} 个失败",
+                "message": f"父体 {sku} 下 {len(children)-failed} 个子体已同步，{pending} 个仍有空项，{failed} 个失败",
                 "data": {
                     "parent_sku": sku,
                     "child_count": len(children),
@@ -164,11 +163,10 @@ def sync_listing_to_product(read_json, sku):
                 return (result), code
             return (result)
 
-    except ValueError as e:
-        return ({"status": "error", "message": str(e)}), 400
-    except Exception as e:
-        print(f"[Sync to Product] 同步异常: {str(e)}")
-        return ({"status": "error", "message": str(e)}), 500
+    except DomainError as e:
+        return {"status":"error","message":str(e)}, e.status
+    except ValueError:
+        return {"status":"error","message":"请核对店铺及 Listing 信息"}, 400
 
 
 def sync_fields_to_variants(read_json, sku):

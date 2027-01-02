@@ -7,7 +7,7 @@ from blueprints.user_auth import login_required, permission_required
 
 from core.validation import DomainError
 from services.permissions.catalog import has_permission
-from services.shops import management, applications
+from services.shops import management, applications, customs
 
 shops_bp = Blueprint('shops', __name__, url_prefix='/api')
 
@@ -102,3 +102,28 @@ def delete_shop(shop_id):
 def set_default_shop(shop_id):
     management.change_state(shop_id, request.current_user['id'], make_default=True)
     return dict(status='success', message='已设置默认店铺')
+
+
+@shops_bp.get('/shops/<int:shop_id>/customs')
+@login_required
+@permission_required('shops:page')
+@permission_required('shops:customs')
+def customs_profiles(shop_id):
+    return dict(status='success',data=customs.profiles(shop_id))
+
+
+@shops_bp.post('/shops/<int:shop_id>/customs')
+@shops_bp.put('/shops/<int:shop_id>/customs/<int:pid>')
+@login_required
+@permission_required('shops:page')
+@permission_required('shops:customs')
+def save_customs(shop_id,pid=None):
+    customs.save(shop_id,request.get_json(),pid)
+    return dict(status='success')
+
+
+@shops_bp.get('/shops/<int:shop_id>/customs-options')
+@login_required
+@permission_required('amazon_invoice_export:export')
+def customs_options(shop_id):
+    return dict(status='success',data=customs.profiles(shop_id,choices=True))

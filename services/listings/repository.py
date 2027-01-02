@@ -2,6 +2,9 @@
 import json
 from datetime import datetime, timezone
 from core.database import get_db_connection
+from services.incident_center import check
+from services.shops.markets import sales_url
+from services.products.suggestions import MISSING_SQL
 from services.listings.bsr import attach_bsr_info
 from services.listings.attributes import _extract_first_lang_value, _extract_first_plain_value, _extract_first_media_location
 
@@ -164,41 +167,6 @@ def _parse_listing_item(item, shop_id, marketplace_id, seller_id):
     return main_row, bullets, images, issue_rows, offers
 
 
-def _sync_fnsku_to_products(fnsku_changes, shop_id, marketplace_id):
-    """将 amazon_listings 中发生变化的 fnsku 同步到 products 表"""
-    if not fnsku_changes:
-        return
-
-    conn = get_db_connection()
-    try:
-        with conn.cursor() as cursor:
-            updated = 0
-            for sku, fn_sku in fnsku_changes.items():
-                cursor.execute(
-                    """
-                    UPDATE products
-                    SET fnsku = %s,
-                        updated_at = NOW()
-                    WHERE seller_sku = %s AND BINARY seller_sku=BINARY %s
-                      AND (SELECT COUNT(*) FROM amazon_listings l WHERE l.sku=products.seller_sku COLLATE utf8mb4_unicode_ci
-                           AND l.is_deleted=0)=1
-                      AND EXISTS (SELECT 1 FROM amazon_listings l WHERE BINARY l.sku=BINARY products.seller_sku
-                           AND l.shop_id=%s AND l.marketplace_id=%s AND BINARY l.fn_sku=BINARY %s
-                           AND l.is_deleted=0 AND (NULLIF(products.asin,'') IS NULL OR BINARY l.asin=BINARY products.asin))
-                      AND (fnsku IS NULL OR fnsku = '' OR fnsku != %s)
-                    """,
-                    (fn_sku, sku, sku, shop_id, marketplace_id, fn_sku, fn_sku)
-                )
-                updated += cursor.rowcount
-        conn.commit()
-        print(f"[FNSKU Sync] 已更新 {updated} 条 products fnsku")
-    except Exception as e:
-        print(f"[FNSKU Sync] 更新 products fnsku 失败: {str(e)}")
-        conn.rollback()
-    finally:
-        conn.close()
-
-
 def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None, binding=None):
     """
     批量同步 Listing 数据到数据库（含子表）
@@ -210,7 +178,6 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None,
     conn = get_db_connection()
     count = 0
     new_skus = []
-    fnsku_changes = {}
     try:
         with conn.cursor() as cursor:
             cursor.execute("""SELECT seller_id,marketplace_id,credential_group_id,region FROM amazon_shops
@@ -234,6 +201,8 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None,
             if existing_skus.difference(all_skus):
                 raise ValueError("SKU 大小写或排序规则冲突，未覆盖原数据")
 
+            synced_asins = {}
+            candidates = set()
             for item in items:
                 main_row, bullets, images, issues, offers = _parse_listing_item(
                     item, shop_id, marketplace_id, seller_id
@@ -241,18 +210,15 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None,
 
                 sku = main_row['sku']
 
+                synced_asins[sku] = main_row['asin']
+                if full is not None and (main_row['parentage_level'] or '').strip().lower() not in ('parent','variation_parent'):
+                    candidates.add(sku)
                 prior = existing_rows.get(sku)
                 if prior and ((prior['asin'] and not main_row['asin']) or
                               ((prior['attrs_size'] or 0) > 2 and main_row['attributes_json'] == '{}')):
                     raise ValueError(f'{sku} 缺少原有 ASIN 或属性，保留原数据')
                 if sku not in existing_skus:
                     new_skus.append(sku)
-
-                # 检测 fnsku 变化，后续同步到 products 表
-                old_fn_sku = (existing_rows.get(sku, {}).get('fn_sku') or '').strip()
-                new_fn_sku = (main_row['fn_sku'] or '').strip()
-                if new_fn_sku and old_fn_sku != new_fn_sku:
-                    fnsku_changes[sku] = new_fn_sku
 
                 # 1. 写入/更新主表
                 sql_main = """
@@ -368,12 +334,34 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None,
 
                 count += 1
 
+            # 先建档、后刊登时只补首次 ASIN。改卖家、改站点或重用 SKU 不得自动继承旧成本。
+            # 利用当前批的绑定查询筛除完整档案。缺项才在提交后重新核对权限和实际空值。
+            missing = (f",EXISTS(SELECT 1 FROM products p WHERE p.id=b.product_id AND p.status=1 "
+                       f"AND ({MISSING_SQL})) needs_fill" if full is not None else "")
+            cursor.execute(f"""SELECT seller_sku, seller_id, marketplace_id, asin {missing}
+                FROM product_listing_bindings b WHERE shop_id=%s AND seller_sku IN ({placeholders})
+                FOR UPDATE""", [shop_id,*all_skus])
+            conflicts = []
+            for product in cursor.fetchall():
+                key = product['seller_sku']
+                asin = synced_asins.get(key)
+                if not product.get('needs_fill'):
+                    candidates.discard(key)
+                if (product['seller_id']!=seller_id or product['marketplace_id']!=marketplace_id
+                        or (product['asin'] and product['asin']!=asin)):
+                    conflicts.append(dict(code='product_identity',title='产品销售身份冲突，请核对关联',ref=key,sku=key))
+                elif not product['asin'] and asin:
+                    url = sales_url(marketplace_id,asin)
+                    cursor.execute("""UPDATE product_listing_bindings SET asin=%s,
+                        sales_url=COALESCE(NULLIF(sales_url,''),%s)
+                        WHERE shop_id=%s AND seller_sku=%s AND NULLIF(asin,'') IS NULL""",(asin,url,shop_id,key))
             if full is not None:
                 # 分页校验通过后，写入与软删必须同时生效。
                 cursor.execute(f"""UPDATE amazon_listings SET is_deleted=1
                     WHERE shop_id=%s AND marketplace_id=%s AND is_deleted=0
                     AND sku NOT IN ({placeholders})""", [shop_id, marketplace_id] + all_skus)
                 full['deleted'] = cursor.rowcount
+                full['product_candidates'] = [sku for sku in all_skus if sku in candidates]
             conn.commit()
     except Exception as e:
         conn.rollback()
@@ -381,9 +369,9 @@ def sync_listings_to_db(shop_id, marketplace_id, seller_id, items, *, full=None,
     finally:
         conn.close()
 
-    # 同步 fnsku 变化到 products 表（与 listing 主事务隔离，失败不影响 listing 同步）
-    _sync_fnsku_to_products(fnsku_changes, shop_id, marketplace_id)
 
+    if conflicts:
+        check('listing',None,conflicts,shop_id=shop_id,market=marketplace_id,scope=seller_id)
     return count, None, new_skus
 
 
@@ -418,7 +406,7 @@ def get_variant_inputs(shop_id, skus):
         return {r['sku']: r for r in cur.fetchall()}
 
 
-def _get_listing_detail_from_db(shop_id, sku, *, rank_only=False):
+def _get_listing_detail_from_db(shop_id, sku, *, rank_only=False, product_only=False):
     """从数据库查询单个 Listing 详情（含子表）"""
     conn = get_db_connection()
     try:
@@ -452,6 +440,8 @@ def _get_listing_detail_from_db(shop_id, sku, *, rank_only=False):
                 ORDER BY sort_order ASC
             """, (shop_id, sku, row["marketplace_id"], sku))
             row['images'] = cursor.fetchall()
+            if product_only:
+                return row
 
             cursor.execute("""
                 SELECT issue_code, message, severity

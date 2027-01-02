@@ -19,7 +19,7 @@ def rebuild(sid):
         warnings = []
         for r in rows:
             cost = get_unit_costs(cur,r['sku'],rate,shop_id=sid) if r['product_id'] else None
-            complete = (cost and cost.sources.get('purchase_cost')=='products.purchase_cost'
+            complete = (cost and cost.sources.get('purchase_cost')=='product_listing_bindings.purchase_cost'
                         and 'note' not in cost.sources['headway'])
             unit = cost.purchase_cost_usd+cost.headway_cost_usd if cost else Decimal(0)
             unit = unit.quantize(Decimal(".00000001"),rounding=ROUND_HALF_UP)
