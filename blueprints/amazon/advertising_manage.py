@@ -66,6 +66,13 @@ def _check_cpc_access():
     if not read_only and 'cpc:manage' not in codes:
         return jsonify(status='error', message='当前仅可查看广告，修改与同步需要 CPC 广告管理权限'), 403
     action = request.endpoint.split('.')[-1]
+    if action in {'list_search_terms', 'latest_report_date', 'get_daily_data', 'structure_tree',
+                  'list_placements', 'get_change_history'}:
+        # 不能让缺失、重复或无效的店铺号被解释为查询所有店铺。
+        shops = request.args.getlist('shop_id')
+        if (len(shops) != 1 or not shops[0].isascii() or not shops[0].isdigit()
+                or len(shops[0]) > 10 or int(shops[0]) < 1):
+            return jsonify(status='error', message='请选择一个有效的店铺'), 400
     if action in ('create_keywords','upload_keywords','keyword_bid_recommendations','create_targets'):
         body = request.form if action == 'upload_keywords' else request.get_json(silent=True)
         if not isinstance(body,dict):
@@ -409,7 +416,7 @@ def list_campaigns():
 
 @advertising_manage_bp.route('/campaigns/<int:campaign_id>', methods=['GET'])
 def campaign_detail(campaign_id):
-    return campaigns.campaign_detail(campaign_id)
+    return campaigns.campaign_detail(campaign_id, request.args)
 
 
 @advertising_manage_bp.route('/campaigns/<int:campaign_id>', methods=['PUT'])
@@ -425,7 +432,7 @@ def list_ad_groups():
 
 @advertising_manage_bp.route('/groups/<int:ad_group_id>', methods=['GET'])
 def ad_group_detail(ad_group_id):
-    return groups.ad_group_detail(ad_group_id)
+    return groups.ad_group_detail(ad_group_id, request.args)
 
 
 @advertising_manage_bp.route('/groups/<int:ad_group_id>', methods=['PUT'])

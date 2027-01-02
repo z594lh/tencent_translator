@@ -1,5 +1,6 @@
 """搜索词、日报和实体关系查询。"""
 from services.permissions.shop_scope import current as shop_scope
+from services.advertising.queries import TARGET_ID, REPORT_SCOPE
 from core.database import get_db_connection
 from services.translation.keywords import enrich_rows as enrich_search_translations
 from services.advertising.metrics import _get_shop_id_optional, _parse_pagination, _parse_date_range, _compute_metrics, _map_entity_row
@@ -49,15 +50,18 @@ def list_search_terms(query_args):
     sort_dir = "DESC" if sort_dir.lower() == "desc" else "ASC"
     sort_expr = _ALL_METRICS[sort_by]
 
-    having_clauses = []
+    having_clauses, having_params = [], []
     for field, expr in _ALL_METRICS.items():
         for suffix, op in _RANGE_OPS:
             val = query_args.get(f"{field}{suffix}", "").strip()
             if val:
                 try:
-                    float(val)
+                    value = float(val)
+                    if not -1e15 <= value <= 1e15:
+                        raise ValueError()
                 except ValueError:
-                    continue
+                    return {"status": "error", "message": "筛选数值无效"}, 400
+                having_params.append(value)
                 having_clauses.append(f"({expr}) {op} %s")
 
     having_sql = (" HAVING " + " AND ".join(having_clauses)) if having_clauses else ""
@@ -66,7 +70,7 @@ def list_search_terms(query_args):
     try:
         where = ["report_type = 'spSearchTerm'", "report_date BETWEEN %s AND %s"]
         params = [start_date, end_date]
-        where.append(shop_scope().condition('shop_id'))
+        where.extend([shop_scope().condition('shop_id'), REPORT_SCOPE])
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         if campaign_id:
@@ -90,39 +94,14 @@ def list_search_terms(query_args):
 
         where_sql = "WHERE " + " AND ".join(where)
 
-        # 提取区间筛选参数值（按顺序与 having_clauses 对应）
-        having_params = []
-        for field in _ALL_METRICS:
-            for suffix, _op in _RANGE_OPS:
-                val = query_args.get(f"{field}{suffix}", "").strip()
-                if val:
-                    try:
-                        having_params.append(float(val))
-                    except ValueError:
-                        pass
-
-        base_from = f"FROM amazon_ads_raw_reports {where_sql}"
+        base_from = f"FROM amazon_ads_raw_reports r {where_sql}"
         base_group = "GROUP BY customer_search_term, campaign_id"
 
         with conn.cursor() as c:
-            # 总数：有 HAVING 时用子查询
-            if having_sql:
-                count_sql = f"""
-                    SELECT COUNT(*) AS total FROM (
-                        SELECT 1
-                        {base_from}
-                        {base_group}
-                        {having_sql}
-                    ) t
-                """
-                c.execute(count_sql, params + having_params)
-            else:
-                count_sql = f"""
-                    SELECT COUNT(DISTINCT CONCAT(customer_search_term, '|', campaign_id)) AS total
-                    {base_from}
-                """
-                c.execute(count_sql, params)
+            c.execute(f"SELECT COUNT(*) AS total FROM (SELECT 1 {base_from} {base_group} {having_sql}) t",
+                      params + having_params)
             total = c.fetchone()["total"]
+            page = min(page, max(1, (total + page_size - 1) // page_size))
 
             # 分页数据
             c.execute(f"""
@@ -150,7 +129,7 @@ def list_search_terms(query_args):
                 {base_from}
                 {base_group}
                 {having_sql}
-                ORDER BY {sort_expr} {sort_dir}
+                ORDER BY {sort_expr} {sort_dir}, customer_search_term, campaign_id
                 LIMIT %s OFFSET %s
             """, params + having_params + [page_size, (page - 1) * page_size])
             rows = c.fetchall()
@@ -167,7 +146,7 @@ def list_search_terms(query_args):
                         pass
         with conn.cursor() as translation_cursor:
             enrich_search_translations(list_data,field='customer_search_term',cursor=translation_cursor)
-        return ({"status": "success", "data": {"list": list_data, "total": total}})
+        return ({"status": "success", "data": {"list": list_data, "total": total, "page": page}})
     finally:
         conn.close()
 
@@ -186,7 +165,7 @@ def latest_report_date(query_args):
     try:
         where = []
         params = []
-        where.append(shop_scope().condition('shop_id'))
+        where.extend([shop_scope().condition('shop_id'), REPORT_SCOPE])
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         if report_type:
@@ -194,7 +173,7 @@ def latest_report_date(query_args):
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
         with conn.cursor() as c:
-            c.execute(f"SELECT MAX(report_date) AS latest_date FROM amazon_ads_raw_reports {where_sql}", params)
+            c.execute(f"SELECT MAX(report_date) AS latest_date FROM amazon_ads_raw_reports r {where_sql}", params)
             row = c.fetchone()
 
         latest_date = row["latest_date"] if row else None
@@ -216,29 +195,11 @@ def get_daily_data(query_args):
         # ========== 1. 广告花费数据（原有逻辑） ==========
         report_rows = []
         if entity_type and entity_id:
-            # targeting 特殊处理
             if entity_type == "target":
-                with conn.cursor() as c:
-                    c.execute(
-                        "SELECT resolved_expression, campaign_id, ad_group_id FROM amazon_ads_targets WHERE target_id = %s AND campaign_id IN (SELECT campaign_id FROM amazon_ads_campaigns WHERE " + shop_scope().condition("shop_id") + ")",
-                        (entity_id,)
-                    )
-                    target = c.fetchone()
-                if not target:
-                    return ({"status": "error", "message": f"target {entity_id} 不存在"}), 404
-                _REPORT_EXPR_MAP = {
-                    "QUERY_HIGH_REL_MATCHES": "close-match",
-                    "QUERY_BROAD_REL_MATCHES": "loose-match",
-                    "ASIN_ACCESSORY_RELATED": "complements",
-                    "ASIN_SUBSTITUTE_RELATED": "substitutes",
-                }
-                report_expr = _REPORT_EXPR_MAP.get(target["resolved_expression"], target["resolved_expression"])
-                where = [
-                    "report_type = %s", "report_date BETWEEN %s AND %s",
-                    "targeting_expression = %s", "campaign_id = %s", "ad_group_id = %s",
-                ]
-                params = ["spTargeting", start_date, end_date, report_expr,
-                          str(target["campaign_id"]), str(target["ad_group_id"])]
+                where = ["report_type='spTargeting'", "report_date BETWEEN %s AND %s", TARGET_ID + "=%s",
+                         "EXISTS (SELECT 1 FROM amazon_ads_targets t WHERE t.target_id=%s "
+                         "AND t.campaign_id=r.campaign_id AND t.ad_group_id=r.ad_group_id)"]
+                params = [start_date, end_date, entity_id, entity_id]
             else:
                 type_config = {
                     "campaign": ("spCampaigns", "campaign_id"),
@@ -258,7 +219,7 @@ def get_daily_data(query_args):
             where = ["report_type = 'spCampaigns'", "report_date BETWEEN %s AND %s"]
             params = [start_date, end_date]
 
-        where.append(shop_scope().condition('shop_id'))
+        where.extend([shop_scope().condition('shop_id'), REPORT_SCOPE])
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
         where_sql = "WHERE " + " AND ".join(where)
@@ -273,7 +234,7 @@ def get_daily_data(query_args):
                     COALESCE(SUM(purchases_7d), 0) AS purchases_7d,
                     COALESCE(SUM(sales_7d), 0) AS sales_7d,
                     COALESCE(MAX(top_of_search_impression_share), 0) AS top_of_search_impression_share
-                FROM amazon_ads_raw_reports
+                FROM amazon_ads_raw_reports r
                 {where_sql}
                 GROUP BY report_date
                 ORDER BY report_date ASC
@@ -287,73 +248,53 @@ def get_daily_data(query_args):
 
 
 def structure_tree(query_args):
+    """按已授权活动批量查询，保留每组每类最多 20 条的预览。"""
     shop_id = _get_shop_id_optional(query_args)
-
     conn = get_db_connection()
     try:
         with conn.cursor() as c:
-            where = "WHERE " + shop_scope().condition("shop_id")
-            params = []
-            if shop_id:
-                where += " AND shop_id = %s"
-                params.append(shop_id)
-
-            c.execute(f"SELECT * FROM amazon_ads_campaigns {where} ORDER BY name", params)
-            campaigns = c.fetchall()
-
-            tree = []
-            for camp in campaigns:
-                cid = camp["campaign_id"]
-                camp_data = _map_entity_row(camp)
-                node = {
-                    "id": f"campaign_{cid}",
-                    "label": camp["name"] or f"Campaign #{cid}",
-                    "type": "campaign",
-                    "data": camp_data,
-                    "children": [],
-                }
-
-                c.execute("SELECT * FROM amazon_ads_ad_groups WHERE campaign_id = %s", (cid,))
-                for ag in c.fetchall():
-                    ag_id = ag["ad_group_id"]
-                    ag_node = {
-                        "id": f"adgroup_{ag_id}",
-                        "label": ag["name"] or f"AdGroup #{ag_id}",
-                        "type": "ad_group",
-                        "data": dict(ag),
-                        "children": [],
-                    }
-
-                    c.execute("SELECT keyword_id, keyword_text, match_type, state FROM amazon_ads_keywords WHERE ad_group_id = %s LIMIT 20", (ag_id,))
-                    for kw in c.fetchall():
-                        ag_node["children"].append({
-                            "id": f"keyword_{kw['keyword_id']}",
-                            "label": kw["keyword_text"],
-                            "type": "keyword",
-                            "data": dict(kw),
-                        })
-
-                    c.execute("SELECT target_id, resolved_expression, state FROM amazon_ads_targets WHERE ad_group_id = %s LIMIT 20", (ag_id,))
-                    for tgt in c.fetchall():
-                        ag_node["children"].append({
-                            "id": f"target_{tgt['target_id']}",
-                            "label": tgt["resolved_expression"],
-                            "type": "target",
-                            "data": dict(tgt),
-                        })
-
-                    c.execute("SELECT ad_id, asin, sku FROM amazon_ads_product_ads WHERE ad_group_id = %s LIMIT 20", (ag_id,))
-                    for pa in c.fetchall():
-                        ag_node["children"].append({
-                            "id": f"productad_{pa['ad_id']}",
-                            "label": pa["asin"] or pa["sku"],
-                            "type": "product_ad",
-                            "data": dict(pa),
-                        })
-
-                    node["children"].append(ag_node)
-                tree.append(node)
-
-        return ({"status": "success", "data": tree})
+            scope = shop_scope().condition('a.shop_id')
+            active = f"""FROM amazon_ads_campaigns a JOIN amazon_shops s
+                ON s.id=a.shop_id AND s.status=1 AND s.ads_profile_id=a.profile_id
+                WHERE a.shop_id=%s AND {scope}"""
+            c.execute(f'SELECT a.* {active} ORDER BY a.name,a.campaign_id', (shop_id,))
+            tree = {row['campaign_id']: {
+                'id': f"campaign_{row['campaign_id']}", 'label': row['name'] or f"Campaign #{row['campaign_id']}",
+                'type': 'campaign', 'data': _map_entity_row(row), 'children': []
+            } for row in c.fetchall()}
+            if not tree:
+                return {'status': 'success', 'data': []}
+            c.execute(f"""SELECT g.* FROM amazon_ads_ad_groups g
+                JOIN (SELECT a.campaign_id {active}) allowed ON allowed.campaign_id=g.campaign_id
+                ORDER BY g.campaign_id,g.ad_group_id""", (shop_id,))
+            groups = {}
+            for row in c.fetchall():
+                cid, gid = row['campaign_id'], row['ad_group_id']
+                group = {'id': f'adgroup_{gid}', 'label': row['name'] or f'AdGroup #{gid}',
+                         'type': 'ad_group', 'data': row, 'children': []}
+                groups[cid, gid] = group
+                tree[cid]['children'].append(group)
+            _load_children(c, groups)
+            return {'status': 'success', 'data': list(tree.values())}
     finally:
         conn.close()
+
+
+def _load_children(cursor, groups):
+    # MySQL 5.7 不支持窗口函数。每组先限制数量，分批读取，避免把所有关键词加载到内存。
+    preview = (
+        ('keywords', 'keyword', 'keyword', 'keyword_id', 'keyword_text', 'match_type,state'),
+        ('targets', 'target', 'target', 'target_id', 'resolved_expression', 'state'),
+        ('product_ads', 'productad', 'product_ad', 'ad_id', 'asin', 'sku'),
+    )
+    pairs = list(groups)
+    for table, prefix, kind, key, label, extra in preview:
+        select = f"""(SELECT campaign_id,ad_group_id,{key},{label},{extra}
+            FROM amazon_ads_{table} WHERE campaign_id=%s AND ad_group_id=%s ORDER BY {key} LIMIT 20)"""
+        for start in range(0, len(pairs), 64):
+            batch = pairs[start:start + 64]
+            cursor.execute(' UNION ALL '.join([select] * len(batch)), [v for pair in batch for v in pair])
+            for row in cursor.fetchall():
+                parent = groups[row.pop('campaign_id'), row.pop('ad_group_id')]
+                parent['children'].append({'id': f'{prefix}_{row[key]}', 'type': kind,
+                                           'label': row[label] or row.get('sku'), 'data': row})

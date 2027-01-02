@@ -55,7 +55,7 @@ def _parse_pagination(query_args):
         page_size = max(1, min(page_size, 100))
     except (ValueError, TypeError):
         page_size = 20
-    return page, page_size
+    return max(1, page), page_size
 
 
 def _parse_date_range(query_args):
@@ -79,6 +79,7 @@ def _compute_metrics(d):
     d["ctr"] = round(clicks / impressions * 100, 4) if impressions > 0 else None
     d["cvr"] = round(orders / clicks * 100, 4) if clicks > 0 else None
     d["cpa"] = round(cost / orders, 4) if orders > 0 else None
+    d["roas"] = round(sales / cost, 4) if cost > 0 else None
     d["acos"] = round(cost / sales * 100, 4) if sales > 0 else None
     return d
 

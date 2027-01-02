@@ -4,6 +4,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from services.incident_center.business import sync_result
+from services.permissions.shop_scope import current
 from services.advertising.history import manual, repository as repo
 from services.advertising import display as ads_display
 from services.advertising import scope as identities
@@ -22,9 +23,12 @@ CATEGORIES = {
 
 
 def context(params):
-    acct = repo.account(params.get('shop_id'))
     scope = params.get('scope') or ('group' if params.get('ad_group_id') else 'campaign')
     try:
+        shop_id = identities.positive_id(params.get('shop_id'), 'shop_id')
+        if not current().allows(shop_id):
+            raise HistoryError('没有该店铺的数据权限', 403)
+        acct = repo.account(shop_id)
         identity = identities.context(acct['shop_id'], params.get('campaign_id'), params.get('ad_group_id'), scope)
     except identities.NegativeError as exc:
         raise HistoryError(str(exc), exc.code) from None
@@ -105,8 +109,23 @@ def query(params, now=None):
     # 旧接口显式 include_children 的行为保持，新页面使用 view 消除歧义。
     view = params.get('view') or ('all' if params.get('include_children') == '1' else
                                   'entity' if params.get('include_children') == '0' else 'console')
-    if view not in ('console', 'all', 'entity'):
+    if view not in ('console', 'all', 'entity', 'operations'):
         raise HistoryError('历史范围无效')
+    if view == 'operations':
+        operation_conditions(where, args)
+        origin = params.get('origin')
+        if origin:
+            ai = "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(audit_context_json,'$.source')),'')='AI'"
+            approved = "COALESCE(JSON_UNQUOTE(JSON_EXTRACT(audit_context_json,'$.confirmation_id')),'') NOT IN ('','null','0')"
+            origins = {
+                'platform': "source='PLATFORM'",
+                'human': f"source='ERP' AND NOT ({ai})",
+                'daily': f"source='ERP' AND ({ai}) AND NOT ({approved})",
+                'approved': f"source='ERP' AND ({ai}) AND ({approved})",
+            }
+            if origin not in origins:
+                raise HistoryError('操作来源无效')
+            where.append(origins[origin])
     if view == 'entity':
         where.append('entity_type=%s'); args.append('AD_GROUP' if ctx['scope'] == 'group' else 'CAMPAIGN')
     elif view == 'console' and ctx['scope'] == 'campaign':
@@ -135,19 +154,40 @@ def query(params, now=None):
         c.execute('SELECT * FROM amazon_ads_history WHERE '+' AND '.join(where)+
                   ' ORDER BY event_time_ms DESC,id DESC LIMIT %s OFFSET %s', args+[size, (page-1)*size])
         rows = c.fetchall()
-    output = []
-    for row in rows:
-        output.append({
-            'id': str(row['id']), 'entityType': row['entity_type'], 'entityId': row['entity_id'],
-            'campaignId': row['campaign_id'], 'adGroupId': row['ad_group_id'],
-            'entityName': row['entity_name'], 'changeType': row['change_type'],
-            'previousValue': repo.loads(row['previous_value']), 'newValue': repo.loads(row['new_value']),
-            'timestamp': row['event_time_ms'], 'metadata': repo.loads(row['metadata']) or {},
-            'source': row['source'], 'sync_status': row['sync_status'], 'write_status': row['write_status'],
-            'operator_name': row['operator_name'], 'local_started_ms': row['local_started_ms'],
-            'platform_time_ms': row['platform_time_ms'], 'match_method': row['match_method'],
-            'error_message': row['error_message'], 'local_before': repo.loads(row['local_before']),
-            'local_after': repo.loads(row['local_after']), 'audit_context': repo.loads(row.get('audit_context_json'))})
-        output[-1]['display'] = ads_display.history_display(output[-1], tz_name)
+    output = [history_item(row, tz_name, operations=view == 'operations') for row in rows]
     return {'list': output, 'total': total, 'page': page, 'page_size': size, 'scope': ctx['scope'], 'view': view,
             'source': 'local', 'timezone': tz_name}
+
+
+def operation_conditions(where, args):
+    # 运营视图只读取本地已记录的人工/AI 操作和平台变更，先过滤再分页。
+    changes = sorted(FILTERS - {'IN_BUDGET'})
+    where.append('change_type IN (' + ','.join(['%s'] * len(changes)) + ')')
+    args.extend(changes)
+    where.append("""(change_type<>'STATUS' OR UPPER(JSON_UNQUOTE(new_value))
+        IN ('ENABLED','PAUSED','ARCHIVED','CREATED','DELETED'))""")
+    where.append("(source='PLATFORM' OR (source='ERP' AND write_status<>'failed'))")
+
+
+def history_item(row, tz_name, *, operations=False):
+    item = {
+        'id': str(row['id']), 'entityType': row['entity_type'], 'entityId': row['entity_id'],
+        'campaignId': row['campaign_id'], 'adGroupId': row['ad_group_id'],
+        'entityName': row['entity_name'], 'changeType': row['change_type'],
+        'previousValue': repo.loads(row['previous_value']), 'newValue': repo.loads(row['new_value']),
+        'timestamp': row['event_time_ms'], 'metadata': repo.loads(row['metadata']) or {},
+        'source': row['source'], 'sync_status': row['sync_status'], 'write_status': row['write_status'],
+        'operator_name': row['operator_name'], 'local_started_ms': row['local_started_ms'],
+        'platform_time_ms': row['platform_time_ms'], 'match_method': row['match_method'],
+        'error_message': row['error_message'], 'local_before': repo.loads(row['local_before']),
+        'local_after': repo.loads(row['local_after']), 'audit_context': repo.loads(row.get('audit_context_json'))}
+    item['display'] = ads_display.history_display(item, tz_name)
+    if operations:
+        audit = item.get('audit_context') or {}
+        item['origin'] = ('platform' if item['source'] == 'PLATFORM' else
+                          'human' if audit.get('source') != 'AI' else
+                          'approved' if audit.get('confirmation_id') else 'daily')
+        # 首页不下发审计原文和与运营记录无关的对话身份。
+        return {k: item[k] for k in ('id', 'display', 'timestamp', 'changeType', 'entityType',
+                                           'operator_name', 'origin', 'write_status', 'source')}
+    return item

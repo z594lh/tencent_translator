@@ -64,8 +64,8 @@ def get_listing_promotions():
     response.headers['Cache-Control'] = 'no-store'
     return response
 
-@amazon_listing_bp.route('/amazon/listings/<sku>/change-history', methods=['GET'])
-@amazon_listing_bp.route('/amazon/listings/<sku>/change-history/<int:history_id>', methods=['GET'])
+@amazon_listing_bp.route('/amazon/listings/<path:sku>/change-history', methods=['GET'])
+@amazon_listing_bp.route('/amazon/listings/<path:sku>/change-history/<int:history_id>', methods=['GET'])
 @login_required
 @permission_required('amazon_listings:page')
 def get_listing_change_history(sku, history_id=None):

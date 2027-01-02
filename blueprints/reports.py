@@ -22,6 +22,7 @@
   SKU 销售数据:
     GET    /api/reports/sku-sales                    分页查询 SKU 销售数据列表
     GET    /api/reports/sku-sales/trend              单个 SKU 每日销售趋势（销量/广告费/利润/ACOS/TACOS）
+    GET    /api/reports/sku-sales/operations         单店 SKU 运营历史和逐日记录数
     POST   /api/reports/sku-sales/generate           手动触发全量生成
     POST   /api/reports/sku-sales/generate/<sku>     手动触发单个 SKU 生成
   数据导入:
@@ -53,6 +54,7 @@ from services.advertising.reports import summary, hierarchy
 from services.business_reports import logs
 from services.business_reports import imports
 from services.business_reports import sales_queries
+from services.operation_history import service as operation_history
 from services.business_reports import turnover_queries
 from services.business_reports import profit_queries
 from services.business_reports import overview, portfolio
@@ -356,6 +358,17 @@ def trigger_sku_sales():
 @resource_guard('reporting')
 def trigger_sku_sales_single(sku):
     return sales_queries.trigger_sku_sales_single(request.get_json, sku)
+
+
+@reports_bp.get('/reports/sku-sales/operations')
+@login_required
+@permission_required('reports:page')
+@permission_required('amazon_listings:page')
+def sku_operation_history():
+    # Listing 历史和 CPC 查询当前均使用 amazon_listings:page，报表权限不能单独读取记录或数量。
+    response = jsonify(status='success', data=operation_history.query(request.args))
+    response.cache_control.no_store = True
+    return response
 
 
 @reports_bp.route('/reports/sku-sales/trend', methods=['GET'])

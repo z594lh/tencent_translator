@@ -13,6 +13,8 @@ import requests
 from flask import has_request_context, request
 
 from core.database import get_db_connection
+from core.time import day_bounds, parse_date
+from core.validation import DomainError
 from services.permissions import identity as operation_identity
 
 TABLE = 'amazon_listing_change_history'
@@ -249,14 +251,29 @@ def utc_iso(value):
     return value.replace(tzinfo=timezone.utc).isoformat() if isinstance(value, datetime) else value
 
 
+def history_scope(shop_id, sku, market, credential, region):
+    # sku 等值使用现有索引，再按字节精确区分大小写。
+    return (['shop_id=%s', 'sku=%s', 'BINARY sku=BINARY %s', 'marketplace_id=%s',
+             'credential_group_id=%s', 'region=%s'],
+            [shop_id, sku, sku, market, credential, region.lower()])
+
+
 def query(shop_id, sku, params, row_id=None):
     """只读返回指定Listing历史与AI来源，详情原值不触发平台或付费请求。"""
     from services.shops.repository import get_shop_by_id
     shop = get_shop_by_id(shop_id)
     if not shop: raise HistoryError('店铺不存在或已停用', 404)
     if not sku or len(sku) > 255: raise HistoryError('SKU无效', 400)
-    filters = ['shop_id=%s', 'sku=%s', 'marketplace_id=%s']
-    values = [shop_id,sku,shop['marketplace_id']]
+    filters, values = history_scope(shop_id, sku, shop['marketplace_id'], shop['credential_group_id'], shop['region'])
+    if params.get('start_date') or params.get('end_date'):
+        try:
+            first, last = (parse_date(params.get(k)) for k in ('start_date', 'end_date'))
+        except DomainError as exc:
+            raise HistoryError(str(exc), 400) from None
+        if first > last or first.year < 1001 or last.year >= 9999:
+            raise HistoryError('日期范围无效', 400)
+        filters.extend(['requested_at >= %s', 'requested_at < %s'])
+        values.extend([day_bounds(first, 'Asia/Shanghai')[0], day_bounds(last, 'Asia/Shanghai')[1]])
     if row_id is not None:
         filters.append('id=%s'); values.append(row_id)
     for name, choices in (('operation_type', OPERATIONS), ('write_status', STATUSES)):

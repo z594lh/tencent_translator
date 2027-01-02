@@ -5,6 +5,7 @@ from core.database import get_db_connection
 from services.shops.clients import get_ads_api_client
 from services.advertising.metrics import _get_shop_id_optional, _parse_date_range, _compute_metrics
 from services.advertising.operations import _log_operation
+from services.advertising.queries import REPORT_SCOPE
 
 
 _PLACEMENT_MAP = {
@@ -36,9 +37,14 @@ def list_placements(query_args):
     c0 = get_db_connection()
     try:
         with c0.cursor() as c:
-            c.execute("SELECT bidding FROM amazon_ads_campaigns WHERE campaign_id = %s AND " + shop_scope().condition("shop_id"), (campaign_id,))
+            c.execute("SELECT a.bidding FROM amazon_ads_campaigns a JOIN amazon_shops s "
+                      "ON a.shop_id=s.id AND s.status=1 AND s.ads_profile_id=a.profile_id "
+                      "WHERE a.campaign_id=%s AND a.shop_id=%s AND " + shop_scope().condition("a.shop_id"),
+                      (campaign_id, shop_id))
             row = c.fetchone()
-        if row and row.get("bidding"):
+        if not row:
+            return {"status":"error","message":"所选店铺下找不到该广告活动"}, 404
+        if row.get("bidding"):
             b = row["bidding"]
             if isinstance(b, str):
                 try: b = json.loads(b)
@@ -55,7 +61,7 @@ def list_placements(query_args):
         where = ["report_type = 'spCampaignsPlacement'", "campaign_id = %s",
                  "report_date BETWEEN %s AND %s"]
         params = [campaign_id, start_date, end_date]
-        where.append(shop_scope().condition('shop_id'))
+        where.extend([shop_scope().condition('shop_id'), REPORT_SCOPE])
         if shop_id:
             where.append("shop_id = %s"); params.append(shop_id)
 
@@ -71,7 +77,7 @@ def list_placements(query_args):
                 COALESCE(SUM(sales_14d),0) sales_14d,
                 COALESCE(SUM(sales_30d),0) sales_30d,
                 COALESCE(MAX(top_of_search_impression_share),0) top_of_search_impression_share
-                FROM amazon_ads_raw_reports
+                FROM amazon_ads_raw_reports r
                 {where_sql} GROUP BY placement ORDER BY cost DESC
             """, params)
             rows = list(c.fetchall())
