@@ -12,7 +12,7 @@ from blueprints.shop_access import authorize
 from services.permissions.sessions import get_user_by_token
 from dotenv import load_dotenv
 
-from services.permissions import accounts
+from services.permissions import accounts, preferences
 from services.permissions.accounts import ALLOWED_PROFILE_FIELDS
 from services.permissions.catalog import get_user_permission_codes
 
@@ -167,6 +167,22 @@ def user_logout():
 
 
 # ============== 获取当前用户信息接口 ==============
+@auth_bp.route('/preferences', methods=['GET', 'PATCH'])
+@login_required
+def user_preferences():
+    """仅操作登录人自己的工作区，偏好不能授予访问权限。"""
+    uid = request.current_user['id']
+    if request.method == 'PATCH':
+        if request.content_length and request.content_length > 4096:
+            raise DomainError('偏好设置内容过长')
+        values = preferences.save(uid, request.get_json(silent=True))
+    else:
+        values = preferences.read(uid)
+    response = jsonify(status='success', data=values)
+    response.headers['Cache-Control'] = 'private, no-store'
+    return response
+
+
 @auth_bp.route('/profile', methods=['GET'])
 @login_required
 def user_profile():

@@ -36,6 +36,7 @@ from blueprints.reports import reports_bp
 from blueprints.cron import cron_bp
 from blueprints import incident_hooks
 from blueprints.incidents import incidents_bp
+from blueprints.announcements import announcements_bp
 from blueprints.permissions import permissions_bp
 from blueprints.ui_config import ui_config_bp
 from blueprints.business_dictionary import business_dictionary_bp
@@ -78,6 +79,7 @@ def get_config():
 
 BLUEPRINTS = (
     incidents_bp,
+    announcements_bp,
     auth_bp,
     translation_bp,
     ai_image_bp,
